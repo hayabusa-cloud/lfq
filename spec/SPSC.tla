@@ -59,6 +59,14 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Produce) /\ WF_vars(Consume)
 CanStep == /\ (tail < Count => ENABLED <<Produce>>_vars)
            /\ (head < Count => ENABLED <<Consume>>_vars)
 
+\* Returning to "check" ends the attempt. Every other local step lowers the bound.
+StepsLeft == [check |-> 4, refresh |-> 3, write |-> 2, read |-> 2,
+              publish |-> 1, release |-> 1]
+Advances(pc) == pc' = "check" \/ StepsLeft[pc'] < StepsLeft[pc]
+BoundedAttempt ==
+    [][ /\ (Produce => Advances(producer))
+        /\ (Consume => Advances(consumer)) ]_vars
+
 CacheBounds == cachedHead <= head /\ head <= cachedTail
                /\ cachedTail <= tail /\ tail <= cachedHead + Capacity
 FreeSlot == producer = "write" => tail < cachedHead + Capacity /\ slots[tail % Capacity] = 0

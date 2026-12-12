@@ -26,9 +26,13 @@ TLC checks that the cached cursors permit each slot access, that reads
 follow FIFO order and that the consumer clears each slot before release.
 
 `CanStep` checks that each unfinished endpoint can take its next step even
-if its peer stays paused. An attempt takes at most four local steps in the
-model. `Delivered` requires all five words to arrive, assuming both endpoints
-keep taking steps and the producer retries the same word after a refusal.
+if its peer stays paused. `BoundedAttempt` checks that each local step
+either ends the attempt or reduces the number of steps left. A call takes
+at most four model steps to check the cache, refresh it if needed, access
+the slot and publish or release it.
+
+`Delivered` requires all five words to arrive, assuming both endpoints keep
+taking steps and the producer retries the same word after a refusal.
 
 ## Packed MPMC claims
 
