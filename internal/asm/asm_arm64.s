@@ -49,9 +49,7 @@ spsc_enq_store_arm64:
 
 	// buffer[idx] = elem
 	MOVD	BUFFER_PTR(R0), R6   // R6 = buffer.ptr
-	LSL	$3, R5               // R5 = idx * 8 (sizeof(uintptr))
-	ADD	R5, R6, R6           // R6 = &buffer[idx]
-	MOVD	R1, (R6)             // buffer[idx] = elem
+	MOVD	R1, (R6)(R5<<3)      // buffer[idx] = elem
 
 	// q.tail.StoreRelease(tail + 1)
 	ADD	$1, R2, R2           // tail++
@@ -107,9 +105,7 @@ spsc_deq_load_arm64:
 
 	// elem = buffer[idx]
 	MOVD	BUFFER_PTR(R0), R6   // R6 = buffer.ptr
-	LSL	$3, R5               // R5 = idx * 8 (sizeof(uintptr))
-	ADD	R5, R6, R6           // R6 = &buffer[idx]
-	MOVD	(R6), R1             // R1 = buffer[idx] = elem
+	MOVD	(R6)(R5<<3), R1      // R1 = buffer[idx] = elem
 
 	// q.head.StoreRelease(head + 1)
 	ADD	$1, R2, R2           // head++

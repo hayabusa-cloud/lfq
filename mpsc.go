@@ -5,6 +5,8 @@
 package lfq
 
 import (
+	"math/bits"
+
 	"code.hybscloud.com/atomix"
 	"code.hybscloud.com/spin"
 )
@@ -15,7 +17,7 @@ import (
 // Producers use FAA to blindly claim positions (SCQ-style), requiring 2n
 // physical slots for capacity n.
 //
-// Memory: 2n slots for capacity n (16+ bytes per slot)
+// Each slot holds a value of type T, an 8-byte cycle tag, and 56 bytes of padding.
 type MPSC[T any] struct {
 	_        pad
 	head     atomix.Uint64 // Consumer index (single consumer writes, but producers read)
@@ -26,7 +28,7 @@ type MPSC[T any] struct {
 	_        pad
 	buffer   []mpscSlot[T]
 	capacity uint64 // n (usable capacity)
-	size     uint64 // 2n (physical slots)
+	shift    uint64 // log2(capacity)
 	mask     uint64 // 2n - 1
 }
 
@@ -53,14 +55,15 @@ func (q *MPSC[T]) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpscSlot[T], size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	for i := range size {
-		q.buffer[i].cycle.StoreRelaxed(i / n)
+		q.buffer[i].cycle.StoreRelaxed(i >> (shift & 63))
 	}
 }
 
@@ -85,7 +88,7 @@ func (q *MPSC[T]) Enqueue(elem *T) error {
 		myTail := q.tail.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myTail&q.mask]
-		expectedCycle := myTail / q.capacity
+		expectedCycle := myTail >> (q.shift & 63)
 
 		slotCycle := slot.cycle.LoadAcquire()
 
@@ -107,7 +110,7 @@ func (q *MPSC[T]) Enqueue(elem *T) error {
 // a producer is still publishing the next item.
 func (q *MPSC[T]) Dequeue() (T, error) {
 	head := q.head.LoadRelaxed()
-	cycle := head / q.capacity
+	cycle := head >> (q.shift & 63)
 	slot := &q.buffer[head&q.mask]
 
 	slotCycle := slot.cycle.LoadAcquire()
@@ -120,7 +123,7 @@ func (q *MPSC[T]) Dequeue() (T, error) {
 	elem := slot.data
 	var zero T
 	slot.data = zero
-	nextEnqCycle := (head + q.size) / q.capacity
+	nextEnqCycle := cycle + 2
 	slot.cycle.StoreRelease(nextEnqCycle)
 	q.head.StoreRelaxed(head + 1)
 

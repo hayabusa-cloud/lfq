@@ -5,6 +5,7 @@
 package lfq
 
 import (
+	"math/bits"
 	"unsafe"
 
 	"code.hybscloud.com/atomix"
@@ -30,7 +31,7 @@ type MPSCIndirect struct {
 	_        pad
 	buffer   []mpmc128Slot
 	capacity uint64
-	size     uint64
+	shift    uint64 // log2(capacity)
 	mask     uint64
 }
 
@@ -51,14 +52,15 @@ func (q *MPSCIndirect) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpmc128Slot, size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	for i := range size {
-		q.buffer[i].entry.StoreRelaxed(i/n, 0)
+		q.buffer[i].entry.StoreRelaxed(i>>(shift&63), 0)
 	}
 }
 
@@ -85,7 +87,7 @@ func (q *MPSCIndirect) Enqueue(elem uintptr) error {
 		myTail := q.tail.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myTail&q.mask]
-		expectedCycle := myTail / q.capacity
+		expectedCycle := myTail >> (q.shift & 63)
 
 		// Check slot and try to write atomically (128-bit CAS)
 		slotCycle, valHi := slot.entry.LoadAcquire()
@@ -111,7 +113,7 @@ func (q *MPSCIndirect) Enqueue(elem uintptr) error {
 // is still publishing the next item.
 func (q *MPSCIndirect) Dequeue() (uintptr, error) {
 	head := q.head.LoadRelaxed()
-	cycle := head / q.capacity
+	cycle := head >> (q.shift & 63)
 	slot := &q.buffer[head&q.mask]
 
 	slotCycle, valHi := slot.entry.LoadAcquire()
@@ -120,7 +122,7 @@ func (q *MPSCIndirect) Dequeue() (uintptr, error) {
 		return 0, ErrWouldBlock
 	}
 
-	nextEnqCycle := (head + q.size) / q.capacity
+	nextEnqCycle := cycle + 2
 	slot.entry.StoreRelease(nextEnqCycle, 0)
 	q.head.StoreRelaxed(head + 1)
 
@@ -150,7 +152,7 @@ type MPSCPtr struct {
 	_        pad
 	buffer   []mpmc128Slot
 	capacity uint64
-	size     uint64
+	shift    uint64 // log2(capacity)
 	mask     uint64
 }
 
@@ -171,14 +173,15 @@ func (q *MPSCPtr) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpmc128Slot, size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	for i := range size {
-		q.buffer[i].entry.StoreRelaxed(i/n, 0)
+		q.buffer[i].entry.StoreRelaxed(i>>(shift&63), 0)
 	}
 }
 
@@ -203,7 +206,7 @@ func (q *MPSCPtr) Enqueue(elem unsafe.Pointer) error {
 		myTail := q.tail.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myTail&q.mask]
-		expectedCycle := myTail / q.capacity
+		expectedCycle := myTail >> (q.shift & 63)
 
 		slotCycle, valHi := slot.entry.LoadAcquire()
 
@@ -225,7 +228,7 @@ func (q *MPSCPtr) Enqueue(elem unsafe.Pointer) error {
 // is still publishing the next item.
 func (q *MPSCPtr) Dequeue() (unsafe.Pointer, error) {
 	head := q.head.LoadRelaxed()
-	cycle := head / q.capacity
+	cycle := head >> (q.shift & 63)
 	slot := &q.buffer[head&q.mask]
 
 	slotCycle, valHi := slot.entry.LoadAcquire()
@@ -234,7 +237,7 @@ func (q *MPSCPtr) Dequeue() (unsafe.Pointer, error) {
 		return nil, ErrWouldBlock
 	}
 
-	nextEnqCycle := (head + q.size) / q.capacity
+	nextEnqCycle := cycle + 2
 	slot.entry.StoreRelease(nextEnqCycle, 0)
 	q.head.StoreRelaxed(head + 1)
 
