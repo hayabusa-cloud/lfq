@@ -55,6 +55,10 @@ Consume ==
 Next == Produce \/ Consume \/ (head = Count /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Produce) /\ WF_vars(Consume)
 
+\* Each endpoint can take its next step even if its peer stays paused.
+CanStep == /\ (tail < Count => ENABLED <<Produce>>_vars)
+           /\ (head < Count => ENABLED <<Consume>>_vars)
+
 CacheBounds == cachedHead <= head /\ head <= cachedTail
                /\ cachedTail <= tail /\ tail <= cachedHead + Capacity
 FreeSlot == producer = "write" => tail < cachedHead + Capacity /\ slots[tail % Capacity] = 0

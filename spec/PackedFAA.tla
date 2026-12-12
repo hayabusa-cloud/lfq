@@ -6,8 +6,8 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 \* At capacity two, both producers claimed tickets before publishing.
-\* Both consumers saw tail = 2 and claimed too. Either first claimant
-\* can stay paused. Producer IDs double as payloads, including zero.
+\* Both consumers saw tail = 2 and claimed too. At least one worker runs.
+\* The rest can stay paused. Producer IDs double as payloads, including zero.
 Writers == {0, 1}
 Readers == {2, 3}
 Workers == Writers \cup Readers
@@ -17,7 +17,7 @@ vars == <<slots, head, pc, pos, sent, taken>>
 
 Init == /\ slots = [i \in 0..1 |-> Pair(i, 0)] /\ head = 2
         /\ pc \in [Workers -> {"scan", "paused"}]
-        /\ pc[1] = "scan" /\ pc[3] = "scan"
+        /\ \E w \in Workers : pc[w] = "scan"
         /\ pos = [w \in Workers |-> 0]
         /\ sent = <<>> /\ taken = <<>>
 

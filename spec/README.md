@@ -24,16 +24,21 @@ refused enqueue or an empty ring for a refused dequeue.
 
 TLC checks that the cached cursors permit each slot access, that reads
 follow FIFO order and that the consumer clears each slot before release.
-`Delivered` requires all five words to arrive, assuming both endpoints keep
-taking steps and the producer retries the same word after a refusal.
+
+`CanStep` checks that each unfinished endpoint can take its next step even
+if its peer stays paused. An attempt takes at most four local steps in the
+model. `Delivered` requires all five words to arrive, assuming both endpoints
+keep taking steps and the producer retries the same word after a refusal.
 
 ## Packed MPMC claims
 
 [PackedFAA.tla](PackedFAA.tla) starts after two producers and two consumers
 claim tickets in a capacity-two [packed MPMC queue](../mpmc_128.go#L67).
-Neither producer has published. The first producer, the first consumer, or
-both can stay paused. A peer can use an earlier position even when it holds
-the later ticket.
+Neither producer has published. TLC checks all 15 nonempty groups of active
+workers. The others stay paused after claiming their tickets. If both
+producers pause, the active consumers must roll back and return
+`ErrWouldBlock`. If only the second producer runs, it can publish at the
+first position.
 
 Only the first two positions of the four-slot ring are reachable, so
 [`position`](../mpmc_128.go#L120) can choose between them using the first tag.
