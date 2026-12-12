@@ -1,0 +1,60 @@
+name: TLA+
+
+on:
+  push:
+    branches: [main]
+    paths: ['spec/*.tla', 'spec/*.cfg', '.github/workflows/tla.yml']
+  pull_request:
+    branches: [main]
+    paths: ['spec/*.tla', 'spec/*.cfg', '.github/workflows/tla.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    name: Check queue models
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download and verify TLA+ tools v1.7.x
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate 'repos/tlaplus/tlaplus/releases?per_page=100' |
+            jq -es 'add
+              | map(select(.draft == false and .prerelease == false)
+                    | select(.tag_name | test("^v1\\.7\\.[0-9]+$")))
+              | max_by(.tag_name | split(".")[2] | tonumber)
+              // error("No stable TLA+ tools v1.7.x release")' > release.json
+          tag=$(jq -r .tag_name release.json)
+          echo "TLA+ tools $tag"
+
+          # The existing jar predates GitHub's release asset digests.
+          digest=$(jq -er '.assets[] | select(.name == "tla2tools.jar")
+            | .digest // "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"' release.json)
+          curl -fsSL --retry 3 -o tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/$tag/tla2tools.jar"
+          echo "${digest#sha256:}  tla2tools.jar" | sha256sum -c -
+
+      - name: Check safety and progress
+        working-directory: spec
+        shell: bash
+        run: |
+          java -version
+          for model in *.tla; do
+            echo "Checking $model"
+            java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC \
+              -workers 1 -config "${model%.tla}.cfg" "$model"
+          done
