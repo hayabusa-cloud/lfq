@@ -36,25 +36,30 @@ taking steps and the producer retries the same word after a refusal.
 
 ## Packed MPMC claims
 
-[PackedFAA.tla](PackedFAA.tla) starts after two producers and two consumers
-claim tickets in a capacity-two [packed MPMC queue](../mpmc_128.go#L67).
-Neither producer has published. TLC checks all 15 nonempty groups of active
-workers. The others stay paused after claiming their tickets. If both
-producers pause, the active consumers must roll back and return
-`ErrWouldBlock`. If only the second producer runs, it can publish at the
-first position.
+[PackedFAA.tla](PackedFAA.tla) checks a [packed MPMC queue](../mpmc_128.go#L67)
+with nominal capacity two and four physical slots. Producers can all pass
+the capacity check before any of them claims a ticket. This lets a burst
+[fill the physical ring](../mpmc_128_test.go#L144).
 
-Only the first two positions of the four-slot ring are reachable, so
-[`position`](../mpmc_128.go#L120) can choose between them using the first tag.
-Scans, pair CAS and claim rollback are separate steps. A consumer that
-observes an empty queue must undo its claim even if a producer publishes
-before the rollback.
+The model starts with zero to four published words and two outstanding
+tickets on each side. TLC checks all 15 nonempty groups of active workers
+for each starting occupancy. The others stay paused after claiming.
+If the first producer pauses, the second can publish at its position.
 
-Each producer sends its own ID, zero or one. TLC checks that each successful
-producer publishes its ID exactly once and that consumers take values in
-publication order. It also checks slot contents, claim accounting and the
-empty observation. All active calls must finish if the group keeps taking
-steps. The model ends before slot reuse and omits admission and hint updates.
+A [scan](../mpmc_128.go#L120), a pair CAS and a rollback are separate steps.
+A consumer can free a slot and a producer can reuse it before another
+consumer attempts its CAS. A CAS using the old tag must fail, and the
+consumer must scan again.
+
+`RefusalWitness` checks that a producer saw all four slots occupied or a
+consumer saw no words when it decided to roll back. The queue can change
+before the worker undoes its claim. `Claims` checks both counters against
+successful transfers and outstanding tickets.
+
+Each successful producer must publish its ID, zero or one, exactly once.
+TLC checks FIFO order and the tag and word in every slot. All active calls
+must finish if the group keeps taking steps. The model omits admission
+and hint updates.
 
 ## Packed sequence cursor helping
 
