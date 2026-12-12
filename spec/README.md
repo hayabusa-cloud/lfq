@@ -63,25 +63,32 @@ and hint updates.
 
 ## Packed sequence cursor helping
 
-A producer or consumer can pause between updating a slot and advancing its
-cursor. A peer that sees the newer sequence can advance the cursor and retry.
-[PackedSeq.tla](PackedSeq.tla) checks this handoff in two-slot `IndirectSeq`
-and `PtrSeq` queues.
+A worker can pause after changing a slot but before advancing its cursor.
+A peer expects the slot's sequence to equal `tail` for enqueue or `head + 1`
+for dequeue. If the sequence is ahead, the peer can advance the cursor
+and retry.
 
-| Queue | State at the pause | What the peer must do |
+[PackedSeq.tla](PackedSeq.tla) checks both distances in two-slot
+`IndirectSeq` and `PtrSeq` queues. The opposite side can change the slot
+a second time while the cursor stays put.
+
+| Stalled cursor | Sequence one ahead | Sequence two ahead |
 |---|---|---|
-| [MPSC](../mpsc_128_seq.go#L59) | A producer published A. `tail` still points to A. | Enqueue B, then dequeue A and B |
-| [SPMC](../spmc_128_seq.go#L76) | A consumer took A from a full queue. `head` still points to A's slot. | Dequeue B |
-| [MPMC](../mpmc_128_seq.go#L68) | A producer published A and a consumer took it. Both cursors still point to A's slot. | Enqueue B, then dequeue B |
+| [MPSC](../mpsc_128_seq.go#L59) or [MPMC](../mpmc_128_seq.go#L68) `tail` | A producer published A. | A consumer already took A. |
+| [SPMC](../spmc_128_seq.go#L76) or [MPMC](../mpmc_128_seq.go#L97) `head` | A consumer took A from a queue holding A and B. | A producer reused A's slot for C. |
 
-After the pause, only the peer changes slot contents. `WF_vars(Peer)` requires
-the peer to take a step whenever it stays enabled. A winner can still advance
-its cursor through `Resume`, but it may also stay paused forever.
+With a stalled `tail`, the peer enqueues B, then drains the remaining words.
+With a stalled `head`, it takes B and then C if present. The
+[MPMC regression test](../mpmc_128_test.go#L442) covers both cursors
+stalled after A was published and removed.
+
+Only the peer changes slots after the initial state. `WF_vars(Peer)`
+requires it to take a step whenever it stays enabled. The original winners
+can advance their cursors through `Resume` or stay paused forever.
 
 `Progress` checks that the peer finishes. `Admitted` rules out a premature
-`ErrWouldBlock`. `FIFO` checks the next word and `Released` checks that both
-slots are ready for reuse. The [MPMC regression test](../mpmc_128_test.go#L442)
-exercises the same pause in Go.
+`ErrWouldBlock`. `FIFO` checks the next word and `Released` checks the final
+cursors and both slots' reuse tags.
 
 ## Run
 
