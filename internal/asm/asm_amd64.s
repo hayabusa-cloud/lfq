@@ -52,9 +52,7 @@ spsc_enq_store:
 
     // buffer[idx] = elem
     MOVQ    BUFFER_PTR(DI), R8   // R8 = buffer.ptr
-    SHLQ    $3, DX               // DX = idx * 8 (sizeof(uintptr))
-    ADDQ    DX, R8               // R8 = &buffer[idx]
-    MOVQ    SI, (R8)             // buffer[idx] = elem
+    MOVQ    SI, (R8)(DX*8)       // buffer[idx] = elem
 
     // q.tail.StoreRelease(tail + 1)
     // On x86-64 TSO, plain MOV provides release semantics
@@ -111,9 +109,7 @@ spsc_deq_load:
 
     // elem = buffer[idx]
     MOVQ    BUFFER_PTR(DI), R8   // R8 = buffer.ptr
-    SHLQ    $3, DX               // DX = idx * 8 (sizeof(uintptr))
-    ADDQ    DX, R8               // R8 = &buffer[idx]
-    MOVQ    (R8), SI             // SI = buffer[idx] = elem
+    MOVQ    (R8)(DX*8), SI       // SI = buffer[idx] = elem
 
     // q.head.StoreRelease(head + 1)
     INCQ    AX                   // head++

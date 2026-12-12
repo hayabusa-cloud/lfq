@@ -5,6 +5,7 @@
 package lfq
 
 import (
+	"math/bits"
 	"unsafe"
 
 	"code.hybscloud.com/atomix"
@@ -20,7 +21,7 @@ import (
 //
 // Entry format: [lo=cycle | hi=value]
 //
-// Memory: 2n slots, 16 bytes per slot
+// Each of the 2n slots holds a 16-byte entry padded to 64 bytes.
 type SPMCIndirect struct {
 	_         pad
 	head      atomix.Uint64 // Consumer index (FAA)
@@ -33,7 +34,7 @@ type SPMCIndirect struct {
 	_         pad
 	buffer    []mpmc128Slot
 	capacity  uint64
-	size      uint64
+	shift     uint64 // log2(capacity)
 	mask      uint64
 }
 
@@ -54,16 +55,17 @@ func (q *SPMCIndirect) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpmc128Slot, size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	q.threshold.StoreRelaxed(3*int64(n) - 1)
 
 	for i := range size {
-		q.buffer[i].entry.StoreRelaxed(i/n, 0)
+		q.buffer[i].entry.StoreRelaxed(i>>(shift&63), 0)
 	}
 }
 
@@ -83,7 +85,7 @@ func (q *SPMCIndirect) Enqueue(elem uintptr) error {
 		return ErrWouldBlock
 	}
 
-	cycle := tail / q.capacity
+	cycle := tail >> (q.shift & 63)
 	slot := &q.buffer[tail&q.mask]
 
 	slotCycle, _ := slot.entry.LoadAcquire()
@@ -117,14 +119,14 @@ func (q *SPMCIndirect) Dequeue() (uintptr, error) {
 		myHead := q.head.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myHead&q.mask]
-		expectedCycle := myHead/q.capacity + 1 // Filled slots have cycle+1
+		expectedCycle := myHead>>(q.shift&63) + 1 // Filled slots have cycle+1
 
 		// Check slot and try to read atomically (128-bit CAS)
 		slotCycle, valHi := slot.entry.LoadAcquire()
 
 		if slotCycle == expectedCycle {
 			// Slot contains data - atomically read and mark consumed
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			if slot.entry.CompareAndSwapAcqRel(slotCycle, valHi, nextEnqCycle, 0) {
 				return uintptr(valHi), nil
 			}
@@ -132,7 +134,7 @@ func (q *SPMCIndirect) Dequeue() (uintptr, error) {
 
 		if int64(slotCycle) < int64(expectedCycle) {
 			// SCQ slot repair: advance stale slot for future enqueuers
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			slot.entry.CompareAndSwapAcqRel(slotCycle, valHi, nextEnqCycle, 0)
 
 			// Slot not yet filled - queue might be empty
@@ -176,7 +178,7 @@ func (q *SPMCIndirect) Cap() int {
 //
 // Entry format: [lo=cycle | hi=pointer as uint64]
 //
-// Memory: 2n slots, 16 bytes per slot
+// Each of the 2n slots holds a 16-byte entry padded to 64 bytes.
 type SPMCPtr struct {
 	_         pad
 	head      atomix.Uint64 // Consumer index (FAA)
@@ -189,7 +191,7 @@ type SPMCPtr struct {
 	_         pad
 	buffer    []mpmc128Slot
 	capacity  uint64
-	size      uint64
+	shift     uint64 // log2(capacity)
 	mask      uint64
 }
 
@@ -210,16 +212,17 @@ func (q *SPMCPtr) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpmc128Slot, size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	q.threshold.StoreRelaxed(3*int64(n) - 1)
 
 	for i := range size {
-		q.buffer[i].entry.StoreRelaxed(i/n, 0)
+		q.buffer[i].entry.StoreRelaxed(i>>(shift&63), 0)
 	}
 }
 
@@ -238,7 +241,7 @@ func (q *SPMCPtr) Enqueue(elem unsafe.Pointer) error {
 		return ErrWouldBlock
 	}
 
-	cycle := tail / q.capacity
+	cycle := tail >> (q.shift & 63)
 	slot := &q.buffer[tail&q.mask]
 
 	slotCycle, _ := slot.entry.LoadAcquire()
@@ -269,11 +272,11 @@ func (q *SPMCPtr) Dequeue() (unsafe.Pointer, error) {
 		myHead := q.head.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myHead&q.mask]
-		expectedCycle := myHead/q.capacity + 1
+		expectedCycle := myHead>>(q.shift&63) + 1
 		slotCycle, valHi := slot.entry.LoadAcquire()
 
 		if slotCycle == expectedCycle {
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			if slot.entry.CompareAndSwapAcqRel(slotCycle, valHi, nextEnqCycle, 0) {
 				return *(*unsafe.Pointer)(unsafe.Pointer(&valHi)), nil
 			}
@@ -281,7 +284,7 @@ func (q *SPMCPtr) Dequeue() (unsafe.Pointer, error) {
 
 		if int64(slotCycle) < int64(expectedCycle) {
 			// SCQ slot repair: advance stale slot for future enqueuers
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			slot.entry.CompareAndSwapAcqRel(slotCycle, valHi, nextEnqCycle, 0)
 
 			tail := q.tail.LoadRelaxed()

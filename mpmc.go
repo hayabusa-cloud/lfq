@@ -5,6 +5,8 @@
 package lfq
 
 import (
+	"math/bits"
+
 	"code.hybscloud.com/atomix"
 	"code.hybscloud.com/spin"
 )
@@ -21,7 +23,7 @@ import (
 // Cycle-based slot validation provides ABA safety: each slot tracks which
 // "cycle" (round) it belongs to via cycle = position / capacity.
 //
-// Memory: 2n slots for capacity n (16+ bytes per slot)
+// Each slot holds a value of type T, an 8-byte cycle tag, and 56 bytes of padding.
 type MPMC[T any] struct {
 	_         pad
 	tail      atomix.Uint64 // Producer index (FAA)
@@ -34,7 +36,7 @@ type MPMC[T any] struct {
 	_         pad
 	buffer    []mpmcSlot[T]
 	capacity  uint64 // n (usable capacity)
-	size      uint64 // 2n (physical slots)
+	shift     uint64 // log2(capacity)
 	mask      uint64 // 2n - 1
 }
 
@@ -62,16 +64,17 @@ func (q *MPMC[T]) Init(capacity int) {
 
 	n := uint64(roundToPow2(capacity))
 	size := n * 2
+	shift := uint64(bits.TrailingZeros64(n))
 
 	q.buffer = make([]mpmcSlot[T], size)
 	q.capacity = n
-	q.size = size
+	q.shift = shift
 	q.mask = size - 1
 
 	q.threshold.StoreRelaxed(3*int64(n) - 1)
 
 	for i := range size {
-		q.buffer[i].cycle.StoreRelaxed(i / n)
+		q.buffer[i].cycle.StoreRelaxed(i >> (shift & 63))
 	}
 }
 
@@ -89,7 +92,7 @@ func (q *MPMC[T]) Enqueue(elem *T) error {
 		myTail := q.tail.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myTail&q.mask]
-		expectedCycle := myTail / q.capacity
+		expectedCycle := myTail >> (q.shift & 63)
 
 		slotCycle := slot.cycle.LoadAcquire()
 
@@ -128,21 +131,21 @@ func (q *MPMC[T]) Dequeue() (T, error) {
 		myHead := q.head.AddAcqRel(1) - 1
 
 		slot := &q.buffer[myHead&q.mask]
-		expectedCycle := myHead/q.capacity + 1
+		expectedCycle := myHead>>(q.shift&63) + 1
 		slotCycle := slot.cycle.LoadAcquire()
 
 		if slotCycle == expectedCycle {
 			elem := slot.data
 			var zero T
 			slot.data = zero
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			slot.cycle.StoreRelease(nextEnqCycle)
 			return elem, nil
 		}
 
 		if int64(slotCycle) < int64(expectedCycle) {
 			// SCQ slot repair: advance stale slot for future enqueuers
-			nextEnqCycle := (myHead + q.size) / q.capacity
+			nextEnqCycle := expectedCycle + 1
 			slot.cycle.CompareAndSwapAcqRel(slotCycle, nextEnqCycle)
 
 			tail := q.tail.LoadAcquire()
