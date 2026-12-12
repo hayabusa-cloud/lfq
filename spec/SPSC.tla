@@ -57,8 +57,13 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Produce) /\ WF_vars(Consume)
 
 CacheBounds == cachedHead <= head /\ head <= cachedTail
                /\ cachedTail <= tail /\ tail <= cachedHead + Capacity
-FreeSlot == producer = "write" => tail < head + Capacity /\ slots[tail % Capacity] = 0
-FIFO == consumer = "read" => head < tail /\ slots[head % Capacity] = head + 1
+FreeSlot == producer = "write" => tail < cachedHead + Capacity /\ slots[tail % Capacity] = 0
+FIFO == consumer = "read" => head < cachedTail /\ slots[head % Capacity] = head + 1
 Cleared == consumer = "release" => slots[head % Capacity] = 0
+
+\* A refusal must follow from the cursor sampled by this attempt.
+RefusalWitness ==
+    [][ /\ (producer = "refresh" /\ producer' = "check" => tail = cachedHead' + Capacity)
+        /\ (consumer = "refresh" /\ consumer' = "check" => head = cachedTail') ]_vars
 Delivered == <>(head = Count)
 ====

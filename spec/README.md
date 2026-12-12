@@ -17,11 +17,15 @@ The producer can pause after writing a word but before publishing it.
 The consumer can pause after clearing a slot but before releasing it.
 The fifth enqueue can succeed only after the consumer releases the first slot.
 
-Each endpoint refreshes its cached view of the other cursor only when the ring
-appears full or empty. A refresh observes the current cursor. TLC checks cache
-bounds, safe reuse, FIFO order and clearing before each release. Delivery
-assumes both endpoints keep taking steps and retry refused calls. The producer
-retries the same word.
+Each endpoint refreshes its cached peer cursor when the ring appears full
+or empty. The model assumes a refresh observes the current cursor.
+`RefusalWitness` checks that the refreshed cursor shows a full ring for a
+refused enqueue or an empty ring for a refused dequeue.
+
+TLC checks that the cached cursors permit each slot access, that reads
+follow FIFO order and that the consumer clears each slot before release.
+`Delivered` requires all five words to arrive, assuming both endpoints keep
+taking steps and the producer retries the same word after a refusal.
 
 ## Packed MPMC claims
 
