@@ -5,92 +5,35 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/lfq/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/lfq)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Languages:** English | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
-
 Lock-free and wait-free FIFO queue implementations for Go.
+
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
 ## Overview
 
-Package `lfq` provides lock-free and wait-free bounded FIFO queues optimized for different producer/consumer patterns (SPSC, MPSC, SPMC, MPMC), ensuring predictable, zero-allocation scaling under high contention.
+`lfq` provides bounded FIFO queues for goroutines that produce and consume values at different rates. When a queue runs out of space, `Enqueue` returns `ErrWouldBlock`. The producer keeps the value and can do other work before retrying.
 
-### Theory and Background
-
-`lfq` builds on foundational concurrency research to overcome the limitations of traditional mutexes and CAS (Compare-And-Swap) loops:
-
-- SPSC queues use the **Lamport ring buffer (1977)**. Each side writes its own cursor and reads the other side’s cursor at most once per enqueue or dequeue.
-- **Scalable Circular Queue (SCQ, 2019)**. Ruslan Nikolaev’s SCQ is the basis for the generic FAA queues.
-
-### The `iox` Non-Blocking I/O Stacks
-
-When a queue operation returns `ErrWouldBlock`, an event loop can service other work and retry later. A synchronous caller can wait with `iox.Backoff`.
+In a single-producer, single-consumer (SPSC) queue with two slots, `1` and `2` fill the queue. The first attempt to enqueue `3` returns `ErrWouldBlock`. Once the consumer takes `1`, the producer retries with the same value.
 
 ```go
-// Direct constructor (recommended for most cases)
-q := lfq.NewSPSC[Event](1024)
+q := lfq.NewSPSC[int](2)
+q.Enqueue(new(1))
+q.Enqueue(new(2))
 
-// Builder API - auto-selects algorithm based on constraints
-q := lfq.Build[Event](lfq.New(1024).SingleProducer().SingleConsumer())  // → SPSC
-q := lfq.Build[Event](lfq.New(1024).SingleConsumer())                   // → MPSC
-q := lfq.Build[Event](lfq.New(1024).SingleProducer().Compact())         // → SPMCSeq
-q := lfq.Build[Event](lfq.New(1024).Compact())                          // → MPMCSeq
+pending := 3
+if err := q.Enqueue(&pending); lfq.IsWouldBlock(err) {
+	fmt.Println("pending", pending)  // pending 3
+	fmt.Println(q.Dequeue())         // 1 <nil>
+	fmt.Println(q.Enqueue(&pending)) // <nil>
+}
+
+fmt.Println(q.Dequeue()) // 2 <nil>
+fmt.Println(q.Dequeue()) // 3 <nil>
+v, err := q.Dequeue()
+fmt.Println(v, lfq.IsWouldBlock(err)) // 0 true
 ```
 
-## Installation
-
-```bash
-go get code.hybscloud.com/lfq
-```
-
-**Requirements:** Go 1.27+
-
-### Compiler Requirement
-
-Use the Atomix Go compiler for production builds and benchmarks. [Atomix Go](https://github.com/hayabusa-cloud/go)
-
-```bash
-# Using Makefile (recommended)
-make install-compiler   # Linux amd64/arm64 or macOS arm64
-make build              # Build with intrinsics compiler
-make test               # Test with intrinsics compiler
-
-# Or build compiler from source
-make install-compiler-source
-```
-
-Both install targets default to the latest published Go 1.27.x Atomix compiler. Export `COMPILER_TAG` to select a specific release. Release discovery uses `jq` and can authenticate to GitHub with `GH_TOKEN`. Source builds use the latest stock Go 1.27.x on `PATH`.
-
-For manual installation, download the archive for your platform and verify it against `SHA256SUMS` from the same release. Place the extracted `go` directory at `$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}`. [Compiler releases](https://github.com/hayabusa-cloud/go/releases)
-
-```bash
-# Build an application that uses lfq
-compiler="$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}"
-GOTOOLCHAIN=local GOROOT="$compiler" "$compiler/bin/go" build ./...
-```
-
-The Atomix compiler inlines `atomix` operations. CI runs correctness tests with standard Go.
-
-## Benchmarks
-
-CI runs `make bench-ci` on native Linux amd64 and arm64 with the Atomix compiler and `GOMAXPROCS=2`. Each Actions summary shows the median of ten samples for session handoff and retry, an enqueue/dequeue pair on each of the four queue types, and `SPMCIndirectSeq` with concurrent consumers. The workflow artifacts contain the raw samples.
-
-`Handoff` transfers one value between two goroutines through the four-slot SPSC data queue used by `sess` or a buffered Go channel of the same capacity. Both use `iox.Backoff` on a full or empty queue. `ns/op` includes that wait time, and `waits/op` counts waits on both sides per delivered value.
-
-`FullRetry` measures a failed enqueue on a full queue, one dequeue, and a successful retry in a single goroutine. Run `make bench-session` for the session cases or `make bench` for the full suite.
-
-On amd64 and arm64, the following benchmarks compare `SPSC[uintptr]` (Go) and `SPSCIndirect` (assembly) in one goroutine. `EnqueueDequeue` times one enqueue followed by one dequeue. `EnqueueWithBatchDrain` reports time per enqueue, including the cost of draining the queue every 1,024 enqueues. The typed queue clears each slot on dequeue. The indirect queue leaves the word in place until the slot is reused.
-
-```bash
-make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
-```
-
-## Queue Types
-
-| Type | Pattern | Progress Guarantee | Use Case |
-|------|---------|-------------------|----------|
-| **SPSC** | Single-Producer Single-Consumer | Wait-free | Pipeline stages, channels |
-| **MPSC** | Multi-Producer Single-Consumer | Lock-free (wait-free dequeue) | Event aggregation, logging |
-| **SPMC** | Single-Producer Multi-Consumer | Lock-free (wait-free enqueue) | Work distribution |
-| **MPMC** | Multi-Producer Multi-Consumer | Lock-free | General purpose |
+The consumer gets `2` and `3` in order. The final `Dequeue` returns `0` with `ErrWouldBlock`. Since `0` can also be a queued value, check the error first.
 
 ### Progress Guarantees
 
@@ -99,246 +42,85 @@ make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
 
 A call that returns `ErrWouldBlock` has completed without transferring an item.
 
-## Algorithms
+## Installation
 
-### SPSC: Lamport Ring Buffer
+With Go 1.27 or later, run the following command from your module directory.
 
-Only the producer advances the tail and only the consumer advances the head. Each refreshes its cached copy of the other cursor at most once per call. Enqueue and dequeue are wait-free and take O(1) steps.
-
-```go
-q := lfq.NewSPSC[int](1024)
-
-// Producer
-value := 42
-fmt.Println(q.Enqueue(&value)) // <nil>
-
-// Consumer
-fmt.Println(q.Dequeue()) // 42 <nil>
-
-elem, err := q.Dequeue()
-fmt.Println(elem, lfq.IsWouldBlock(err)) // 0 true
+```bash
+go get code.hybscloud.com/lfq
 ```
 
-### MPSC/SPMC/MPMC: FAA-Based (Default)
+Use [Atomix Go](#compiler-requirement) for production builds and benchmarks. CI also checks correctness with standard Go.
 
-Default multi-access queues use fetch-and-add (FAA) to claim positions in a ring of `2n` slots. In `MPMCIndirect` and `MPMCPtr`, workers publish and remove values at consecutive slot positions. Another worker can use the next position if a claimant pauses.
+## Queue Types
 
-- **Trade-off**: Requires `2n` physical slots for nominal capacity `n`.
-- **Transient Capacity**: With `P` concurrent producers, up to `P-1` additional items may be transiently enqueued beyond `Cap()` before backpressure applies.
+In `lfq`, each queue name starts with the number of producers (`SP` for one, `MP` for several), followed by the number of consumers (`SC` for one, `MC` for several).
 
-For `MPSC[T]`, `MPSCIndirect` and `MPSCPtr`, at most `Cap()` calls to `Enqueue` may be in flight, including calls from paused producers.
+### Choosing a queue
 
-When sharing `MPMC[T]`, `SPMC[T]`, `SPMCIndirect` or `SPMCPtr`, fill a fresh queue with one batch of at most `Cap()` items and follow the [single-consumer drain protocol](#graceful-shutdown). Use the corresponding `Seq` queue when consumers poll during production or dequeue concurrently.
+Count the goroutines that call `Enqueue` and those that call `Dequeue`. These typed queues let consumers take items while producers are still sending. The constructor returns a pointer to the concrete queue. The builder selects the same implementation and returns `lfq.Queue[T]`.
 
-```go
-// Multiple producers, single consumer
-q := lfq.NewMPSC[Event](1024)  // FAA producers, wait-free dequeue
+| Producers | Consumers | Constructor | Builder |
+|---|---|---|---|
+| One | One | `lfq.NewSPSC[T](n)` | `lfq.Build[T](lfq.New(n).SingleProducer().SingleConsumer())` |
+| Several | One | `lfq.NewMPSC[T](n)` | `lfq.Build[T](lfq.New(n).SingleConsumer())` |
+| One | Several | `lfq.NewSPMCSeq[T](n)` | `lfq.Build[T](lfq.New(n).SingleProducer().Compact())` |
+| Several | Several | `lfq.NewMPMCSeq[T](n)` | `lfq.Build[T](lfq.New(n).Compact())` |
 
-// One producer fills a fresh batch
-q := lfq.NewSPMC[Task](1024)
+For `MPSC`, choose a capacity at least as large as the maximum number of overlapping `Enqueue` calls, including paused calls. For a strict limit on the number of queued items, use `lfq.NewMPSCSeq[T](n)` or add `Compact()` to the single-consumer builder.
 
-// Multiple producers fill a fresh batch
-q := lfq.NewMPMC[*Request](4096)
-```
+With multiple consumers, `Compact()` selects `SPMCSeq` or `MPMCSeq` for live polling. The defaults, `SPMC` and `MPMC`, require [one batch on a fresh queue](#one-batch-on-a-fresh-queue). The [concurrent examples](example_concurrent_test.go) show how to distribute jobs with `SPMCSeq` and connect pipeline stages with `SPSC`.
 
-Cycle-based slot validation provides ABA safety without epoch counters or hazard pointers.
+### Queue implementations
 
-### Indirect/Ptr Variants: 128-bit Atomic Operations
+Start with a fresh [builder](options.go), `b := lfq.New(n)`. If the column starts with `SP`, call `b.SingleProducer()`. If it ends in `SC`, call `b.SingleConsumer()`. Then use the expression in the chosen row. Each setting, including `Compact()`, modifies `b` in place.
 
-Indirect and Ptr queue variants (all non-SPSC variants except Compact Indirect) pack sequence number and payload into a single 128-bit atomic. This reduces cache line contention and improves throughput under high concurrency.
+| Representation | SPSC | MPSC | SPMC | MPMC | Builder |
+|---|---|---|---|---|---|
+| Typed | `SPSC[T]` | `MPSC[T]` | `SPMC[T]`† | `MPMC[T]`† | `lfq.Build[T](b)` |
+| Typed sequence | — | `MPSCSeq[T]` | `SPMCSeq[T]` | `MPMCSeq[T]` | `lfq.Build[T](b.Compact())` |
+| Indirect | `SPSCIndirect` | `MPSCIndirect` | `SPMCIndirect`† | `MPMCIndirect` | `b.BuildIndirect()` |
+| Compact indirect | — | `MPSCCompactIndirect` | `SPMCCompactIndirect` | `MPMCCompactIndirect` | `b.Compact().BuildIndirect()` |
+| Indirect sequence | — | `MPSCIndirectSeq` | `SPMCIndirectSeq` | `MPMCIndirectSeq` | Direct constructor only |
+| Pointer | `SPSCPtr` | `MPSCPtr` | `SPMCPtr`† | `MPMCPtr` | `b.BuildPtr()` |
+| Pointer sequence | — | `MPSCPtrSeq` | `SPMCPtrSeq` | `MPMCPtrSeq` | `b.Compact().BuildPtr()` |
 
-For Ptr variants that encode pointers in 128-bit slots (FAA and PtrSeq), keep a typed reference to each Go object at a stable address until its consumer takes ownership.
+† When sharing a marked queue, use a [fresh queue for each batch](#one-batch-on-a-fresh-queue) of at most `Cap()` items. Wait for all producers to finish, call `Drain`, then let one consumer dequeue the batch.
 
-```go
-// Indirect stores the sequence and value in one atomic pair.
-q := lfq.NewMPMCIndirect(4096)
-
-// Ptr - same optimization for unsafe.Pointer
-q := lfq.NewMPMCPtr(4096)
-```
-
-## Builder API
-
-Automatic algorithm selection based on constraints:
-
-```go
-// SPSC - both constraints → Lamport ring
-q := lfq.Build[T](lfq.New(1024).SingleProducer().SingleConsumer())
-
-// MPSC - single consumer only
-q := lfq.Build[T](lfq.New(1024).SingleConsumer())
-
-// SPMC - single producer only
-q := lfq.Build[T](lfq.New(1024).SingleProducer())
-
-// MPMC - default builder options
-q := lfq.Build[T](lfq.New(1024))
-```
-
-## Variants
-
-Each queue type has three variants:
-
-| Variant | Element Type | Use Case |
-|---------|--------------|----------|
-| Generic | `[T any]` | Type-safe, general purpose |
-| Indirect | `uintptr` | Index-based pools, handles |
-| Ptr | `unsafe.Pointer` | Zero-copy pointer passing |
-
-```go
-// Generic
-q := lfq.NewMPMC[MyStruct](1024)
-
-// Indirect - for pool indices
-q := lfq.NewMPMCIndirect(1024)
-q.Enqueue(uintptr(poolIndex))
-
-// Pointer into a package-level message array
-q := lfq.NewMPMCPtr(len(messages))
-q.Enqueue(unsafe.Pointer(&messages[i]))
-```
-
-### Compact Mode
-
-Compact() selects CAS-based algorithms that use n physical slots (vs 2n for FAA-based default). Use when memory efficiency is more important than contention scalability:
-
-```go
-// Compact mode - CAS-based, n slots
-q := lfq.New(4096).Compact().BuildIndirect()
-```
-
-| Mode | Algorithm | Physical Slots | Use When |
-|------|-----------|----------------|----------|
-| Default | FAA-based | 2n | High contention, scalability |
-| Compact | CAS-based | n | Memory constrained |
-
-SPSC variants already use n slots (Lamport ring buffer) and ignore `Compact()`. For other topologies, `Compact().BuildIndirect()` accepts 63-bit values. `SPMCCompactIndirect` and `MPMCCompactIndirect` also require values to stay distinct while concurrent consumers can observe them.
-
-For duplicate `uintptr` values with multiple consumers, use `NewSPMCIndirectSeq` with one producer or `NewMPMCIndirect` with multiple producers.
+`Compact()` leaves SPSC unchanged. For other configurations, `b.Compact().BuildIndirect()` selects a compact queue with [handle restrictions](#handles-and-pointers). To use a sequence queue with repeated or full-width `uintptr` handles, call `NewMPSCIndirectSeq`, `NewSPMCIndirectSeq` or `NewMPMCIndirectSeq` directly.
 
 ## Operations
 
-| Operation | Returns | Description |
-|-----------|---------|-------------|
-| `Enqueue(elem)` | `error` | `nil` on insertion, otherwise `ErrWouldBlock` |
-| `Dequeue()` | `(T, error)` | The next item and `nil`, or the zero value and `ErrWouldBlock` |
-| `Cap()` | `int` | Queue capacity |
+`Enqueue` returns `nil` when the queue accepts the item. A successful `Dequeue` returns the next item and `nil`. The [queue interface](types.go) determines what the consumer receives.
 
-The default MPSC queues, `MPSCSeq[T]`, and `MPMCSeq[T]` can return `ErrWouldBlock` from `Dequeue` while a producer is publishing the next item, even after a later enqueue succeeds. `SPMCSeq[T]` and `MPMCSeq[T]` can return it from `Enqueue` while a consumer is releasing the next slot, even after a later dequeue succeeds.
+| Interface | Producer call | Consumer receives |
+|---|---|---|
+| `Queue[T]` | `q.Enqueue(&v)` | A copy of `v` by assignment |
+| `QueueIndirect` | `q.Enqueue(idx)` | A `uintptr` handle, such as a pool index |
+| `QueuePtr` | `q.Enqueue(ptr)` | The same `unsafe.Pointer` |
 
-### Error Handling
+Either operation can return `lfq.ErrWouldBlock`, the same signal as `iox.ErrWouldBlock`. If `Enqueue` returns it, keep the item. If `Dequeue` returns it, ignore the zero value and try again later.
 
-The full SPSC queue refuses `3`. The producer keeps it and retries after the consumer takes `1`. The consumer then receives `2` and `3` in order.
+### When the next slot is busy
 
-```go
-q := lfq.NewSPSC[int](2)
-q.Enqueue(new(1))
-q.Enqueue(new(2))
+In a two-slot [`MPMCSeq[int]`](mpmc_seq.go) queue, a caller first claims a position, then publishes the value or releases the slot. Another caller can finish work on the second slot while the first is still busy.
 
-pending := 3
-fmt.Println(lfq.IsWouldBlock(q.Enqueue(&pending))) // true
-fmt.Println(q.Dequeue())                           // 1 <nil>
-fmt.Println(q.Enqueue(&pending))                   // <nil>
+| Initial contents | Overlapping calls | What the next caller sees |
+|---|---|---|
+| Empty | A producer reserves slot 0 for `10` and pauses. Another publishes `11` in slot 1. | `Dequeue` returns `ErrWouldBlock`. Once the first producer publishes, the consumer can take `10` and then `11`. |
+| `10`, `11` | A consumer claims slot 0 and pauses. Another takes `11` and releases slot 1. | `Enqueue` returns `ErrWouldBlock`. The producer can retry when the first consumer releases slot 0. |
 
-for {
-	item, err := q.Dequeue()
-	if lfq.IsWouldBlock(err) {
-		break
-	}
-	fmt.Println(item)
-}
-```
+The default MPSC queues and `MPSCSeq[T]` can also return `ErrWouldBlock` from `Dequeue` while a producer is publishing a value. On `SPMCSeq[T]`, `Enqueue` can return the same signal while a consumer is releasing a slot. A single poll cannot tell you whether production has ended.
 
-## Usage Patterns
+### Limiting retries
 
-The following patterns demonstrate how `lfq` can be integrated into concurrent systems. By avoiding allocations in the hot path and utilizing appropriate queue variants, you can achieve substantial latency reductions.
+An event loop can service other work before retrying. A synchronous producer can use `iox.Backoff` if the consumer can run independently.
 
-### Buffer Pool
-
-One goroutine borrows buffers from the pool and one returns them. Each successful `alloc` leaves room in the free list for a return. Call `free` exactly once, after the buffer’s last use.
-
-```go
-const poolSize = 1024
-const bufSize = 4096
-
-pool := make([][]byte, poolSize)
-freeList := lfq.NewSPSCIndirect(len(pool))
-for i := range pool {
-	pool[i] = make([]byte, bufSize)
-	freeList.Enqueue(uintptr(i))
-}
-
-alloc := func() ([]byte, uintptr, bool) {
-	idx, err := freeList.Dequeue()
-	if err != nil {
-		return nil, 0, false
-	}
-	return pool[idx], idx, true
-}
-free := func(idx uintptr) {
-	freeList.Enqueue(idx)
-}
-
-if buf, idx, ok := alloc(); ok {
-	copy(buf, "hello")
-	free(idx)
-}
-```
-
-### Event Aggregation
-
-The aggregator runs for the lifetime of the service. Each producer keeps its current reading until the queue accepts it.
-
-```go
-type Event struct {
-	Source    string
-	Timestamp time.Time
-	Data      any
-}
-
-// Multiple sources → Single processor
-events := lfq.NewMPSC[Event](max(8192, len(sensors)))
-
-// Event sources (multiple producers)
-for sensor := range slices.Values(sensors) {
-	go func(s Sensor) {
-		var backoff iox.Backoff
-		for reading := range s.Readings() {
-			ev := Event{
-				Source:    s.Name(),
-				Timestamp: time.Now(),
-				Data:      reading,
-			}
-			for events.Enqueue(&ev) != nil {
-				backoff.Wait()
-			}
-			backoff.Reset()
-		}
-	}(sensor)
-}
-
-// Single aggregator (single consumer)
-go func() {
-	var backoff iox.Backoff
-	for {
-		ev, err := events.Dequeue()
-		if err != nil {
-			backoff.Wait()
-			continue
-		}
-		backoff.Reset()
-		aggregate(ev)
-	}
-}()
-```
-
-### Backpressure Handling
-
-The caller-defined helper `func EnqueueWithRetry(q lfq.Queue[Item], item Item, maxAttempts int) bool` counts the first attempt toward its limit. A zero limit returns `false` immediately.
+In `func offer(q lfq.Producer[int], item int, attempts int) bool`, the limit includes the first attempt. A limit of zero returns `false` immediately.
 
 ```go
 var backoff iox.Backoff
-for attempt := range maxAttempts {
+for attempt := range attempts {
 	if attempt > 0 {
 		backoff.Wait()
 	}
@@ -349,91 +131,227 @@ for attempt := range maxAttempts {
 return false
 ```
 
-### Graceful Shutdown
+If `offer` returns `false`, the caller still has the item. When reusing a backoff across items, call `Reset` after each success.
 
-To drain a batch from a freshly initialized queue, wait for every producer's final `Enqueue()` to return. Call `Drain()` if the queue supports it. A single consumer then makes the first `Dequeue()` call and continues until `ErrWouldBlock`.
+### Aggregating events as they arrive
+
+Three sources each send the readings `1`, `2` and `3` to one consumer. Each source has at most one `Enqueue` in progress. `NewMPSC` rounds the requested capacity of three up to four, enough for all three producers to enqueue concurrently.
 
 ```go
-// Producer goroutines finish
-prodWg.Wait()
-
-// For a queue value initialized with Init, use its address as q.
-if d, ok := any(q).(lfq.Drainer); ok {
-	d.Drain()
+type Event struct {
+	Source int
+	Value  int
 }
 
-// Dequeue until the queue reports empty.
+const sources = 3
+const readings = 3
+
+q := lfq.NewMPSC[Event](sources)
+var wg sync.WaitGroup
+for source := range sources {
+	wg.Go(func() {
+		var backoff iox.Backoff
+		for i := 1; i <= readings; i++ {
+			ev := Event{Source: source, Value: i}
+			for lfq.IsWouldBlock(q.Enqueue(&ev)) {
+				backoff.Wait()
+			}
+			backoff.Reset()
+		}
+	})
+}
+
+var backoff iox.Backoff
+var totals [sources]int
+var count int
+for count < sources*readings {
+	ev, err := q.Dequeue()
+	if lfq.IsWouldBlock(err) {
+		backoff.Wait()
+		continue
+	}
+	backoff.Reset()
+	totals[ev.Source] += ev.Value
+	count++
+}
+wg.Wait()
+fmt.Println(totals) // [6 6 6]
+```
+
+Only the consumer updates `totals`. It counts nine successful dequeues, leaving the count and totals unchanged on `ErrWouldBlock`. Calling `wg.Wait()` before the first dequeue could leave the producers waiting for space.
+
+For a stream of unknown length, keep consuming while a separate goroutine waits for the producers to finish and signals completion. After that signal, keep calling `Dequeue` until it returns `ErrWouldBlock`. The last item may have arrived after the previous poll.
+
+### One batch on a fresh queue
+
+When sharing `SPMC[T]`, `MPMC[T]`, `SPMCIndirect` or `SPMCPtr`, start with a fresh queue and enqueue at most `Cap()` items. Wait for every producer’s final `Enqueue` to return. Call `Drain` **before the first dequeue**, then let one consumer continue until `ErrWouldBlock`.
+
+The `lfq.Queue[T]` interface returned by `lfq.Build[T]` has no `Drain` method. Using `lfq.NewMPMC[string](4)` gives the consumer a `*lfq.MPMC[string]` so it can call `q.Drain()` directly.
+
+```go
+q := lfq.NewMPMC[string](4)
+var wg sync.WaitGroup
+for id := range 3 {
+	wg.Go(func() {
+		msg := fmt.Sprintf("msg from producer %d", id)
+		if err := q.Enqueue(&msg); err != nil {
+			fmt.Println(err)
+		}
+	})
+}
+
+wg.Wait()
+q.Drain()
 for {
-	item, err := q.Dequeue()
-	if err != nil {
+	msg, err := q.Dequeue()
+	if lfq.IsWouldBlock(err) {
 		break
 	}
-	process(item)
+	fmt.Println(msg)
 }
 ```
 
-`Drain()` disables the dequeue threshold on the generic FAA MPMC queue and the FAA SPMC queues. On FAA MPSC queues it signals the end of production. `MPMCIndirect` and `MPMCPtr` implement `Drain()` as a no-op. SPSC queues drain directly.
+All three messages fit in the queue, so `wg.Wait()` can finish before the first dequeue. The order depends on how the producers run. `Drain` disables the dequeue threshold. Each `Dequeue` removes one message.
 
-## When to Use Which Queue
+Under the [`Drainer` contract](types.go), `Drain` is a hint for the default MPSC queues and a no-op for `MPMCIndirect` and `MPMCPtr`.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    How many producers?                          │
-│                                                                 │
-│      ┌──────────────────┐          ┌────────────────────┐      │
-│      │    One (SPSC/     │          │   Multiple (MPMC/  │      │
-│      │    SPMC)          │          │   MPSC)            │      │
-│      └────────┬─────────┘          └─────────┬──────────┘      │
-│               │                               │                 │
-│               ▼                               ▼                 │
-│   ┌──────────────────┐              ┌──────────────────┐       │
-│   │ One consumer?    │              │ One consumer?    │       │
-│   └────────┬─────────┘              └────────┬─────────┘       │
-│    Yes     │     No                  Yes     │     No          │
-│     │      │      │                   │      │      │          │
-│     ▼      │      ▼                   ▼      │      ▼          │
-│  SPSC[T]   │  SPMCSeq[T]           MPSC[T]   │  MPMCSeq[T]     │
-│            │                                 │                  │
-└────────────┴─────────────────────────────────┴─────────────────┘
+## Buffer ownership
 
-Variant Selection:
-• Generic [T]     → Type-safe, copying semantics
-• Indirect        → Pool indices, buffer offsets (uintptr)
-• Ptr             → Zero-copy object passing (unsafe.Pointer)
-```
+A successful dequeue frees a queue slot. The consumer may still be reading the buffer.
 
-### Capacity
+### What the queue copies
 
-Capacity rounds up to the next power of 2:
+A successful `Enqueue(&msg)` copies `msg` by assignment. The producer can immediately reassign `msg`. For a slice, each copy has its own length and capacity, but both refer to the same backing array.
 
 ```go
-q := lfq.NewMPMC[int](3)     // Actual capacity: 4
-q := lfq.NewMPMC[int](4)     // Actual capacity: 4
-q := lfq.NewMPMC[int](1000)  // Actual capacity: 1024
-q := lfq.NewMPMC[int](1024)  // Actual capacity: 1024
+q := lfq.NewSPSC[[]byte](2)
+buf := []byte("go")
+msg := buf
+fmt.Println(q.Enqueue(&msg)) // <nil>
+
+msg = msg[:1]
+received, err := q.Dequeue()
+fmt.Println(string(msg), string(received), err) // g go <nil>
+
+received[0] = 'G'
+fmt.Println(string(buf)) // Go
 ```
 
-Minimum capacity is `2`. Constructors panic if `capacity < 2`.
+Shortening `msg` leaves `received` at length two. Writing through `received` changes `buf` from `go` to `Go`. **Wait until the consumer finishes using the buffer before overwriting it.** A [second queue](#returning-a-buffer-to-the-pool) can signal when the buffer is available again.
 
-## Memory Layout
+### Handles and pointers
 
-All queues use cache-line padding (64 bytes) to prevent false sharing:
+For one producer and several consumers polling concurrently, use `NewSPMCIndirectSeq` for handles or `NewSPMCPtrSeq` for pointers.
+
+- **Handles.** Outside SPSC, `Compact().BuildIndirect()` accepts 63-bit handles, including zero. With multiple consumers, keep handles distinct as long as any consumer could still observe them, including a paused consumer.
+- **Pointers.** After a successful enqueue, leave the object to the consumer. Packed queues store the address bits. Keep a typed reference to each Go object and ensure its address stays stable through the handoff. The [pointer example](example_test.go) uses `runtime.Pinner` to pin an array.
+
+### Returning a buffer to the pool
+
+The [buffer pool example](example_test.go) uses two queues of indices. The producer takes an index from `free`, fills the buffer and sends the index to `ready`. The consumer returns it to `free` after the last read. Here the two roles take turns so you can see exactly when index `0` becomes available again.
 
 ```go
-type MPMC[T any] struct {
-    _        [64]byte      // Padding
-    tail     atomix.Uint64 // Producer index
-    _        [64]byte      // Padding
-    head     atomix.Uint64 // Consumer index
-    _        [64]byte      // Padding
-    buffer   []slot[T]
-    // ...
+var pool [2][5]byte
+free := lfq.NewSPSCIndirect(len(pool))
+ready := lfq.NewSPSCIndirect(len(pool))
+for i := range pool {
+	free.Enqueue(uintptr(i))
+}
+
+for _, word := range []string{"hello", "world"} {
+	idx, _ := free.Dequeue()
+	copy(pool[idx][:], word)
+	ready.Enqueue(idx)
+}
+
+idx, _ := ready.Dequeue()
+_, err := free.Dequeue()
+fmt.Println(lfq.IsWouldBlock(err)) // true
+fmt.Println(string(pool[idx][:]))  // hello
+free.Enqueue(idx)
+
+reused, _ := free.Dequeue()
+fmt.Println(reused) // 0
+copy(pool[reused][:], "again")
+ready.Enqueue(reused)
+
+for range 2 {
+	idx, _ := ready.Dequeue()
+	fmt.Println(string(pool[idx][:]))
+	free.Enqueue(idx)
 }
 ```
 
-## Race Detection
+Taking the index for `hello` from `ready` leaves `free` empty. Once the consumer returns index `0`, the producer can overwrite `hello` with `again`. The last two reads print `world` and `again` in that order.
 
-Go’s race detector cannot observe all synchronization in `atomix` assembly. Run `go test -race ./...` for the instrumented tests. Run `go test ./...` to include the concurrent tests and examples skipped in race builds.
+Each queue can hold the entire pool. Returning each index exactly once guarantees space for every return. When the producer and consumer run concurrently, check for `ErrWouldBlock` before using a dequeued index. Zero is a valid index.
+
+## Capacity and algorithms
+
+Constructors panic for capacities below two and round the requested capacity up to a power of two. A request for 1,000 gives `Cap() == 1024`. There is no `Len` method. Use the result of each operation to decide whether the transfer succeeded.
+
+- **SPSC** uses a Lamport ring (1977) with `n` slots for capacity `n`. The producer advances the tail after writing the value. The consumer advances the head after reading and clearing the typed slot. Each refreshes its cached copy of the other cursor at most once per call. Both operations are wait-free. Retire a typed SPSC queue before its 64-bit cursors wrap.
+- **Default MPSC** uses fetch-and-add (FAA) to reserve positions. For `MPSC[T]`, `MPSCIndirect` and `MPSCPtr`, at most `Cap()` calls to `Enqueue` may overlap, including paused calls. With `P` overlapping producers, the queue can temporarily accept up to `P-1` extra items.
+- **FAA rings** use `2n` physical slots for all default queues except SPSC. The typed `MPMC` and `SPMC` rings use cycle tags derived from Nikolaev’s Scalable Circular Queue (SCQ, 2019).
+- **Compact mode** uses compare-and-swap (CAS) and `n` slots outside SPSC. The size of each slot depends on the payload and metadata. `Compact()` leaves SPSC unchanged.
+
+`MPMCIndirect` and `MPMCPtr` publish the value and slot generation together with a 128-bit CAS. If one producer pauses after claiming a ticket, another can publish at that position. Overlapping producers can exceed their nominal capacity.
+
+The [queue models](spec/README.md) describe the schedules and bounds they check.
+
+### Ring storage
+
+With a requested capacity of 1,000, all three queues below report the same `Cap()`. The sizes of their backing arrays exclude the queue object and allocator overhead.
+
+| Queue | Physical slots | Bytes per slot | Array size |
+|---|---|---|---|
+| [`SPSC[int64]`](spsc.go) | 1,024 | 8 | 8 KiB |
+| [`MPSC[int64]`](mpsc.go) | 2,048 | 72 | 144 KiB |
+| [`MPSCSeq[int64]`](mpsc_seq.go) | 1,024 | 72 | 72 KiB |
+
+`SPSC[int64]` stores the values directly. Each slot in the two MPSC queues also contains an 8-byte tag and 56 bytes of padding. For other element types, account for the size and alignment of `T`.
+
+## Building and testing
+
+### Compiler Requirement
+
+The [Atomix Go compiler](https://github.com/hayabusa-cloud/go) inlines `atomix` operations. On Linux amd64, Linux arm64 and macOS arm64, run these commands from the `lfq` repository to install the compiler, build the package and run the tests.
+
+```bash
+make install-compiler
+make build
+make test
+```
+
+To build the compiler from source, use `make install-compiler-source`. Both targets default to the latest published Go 1.27.x Atomix compiler. Export `COMPILER_TAG` to select a specific release. Release discovery uses `jq` and can authenticate to GitHub with `GH_TOKEN`. Source builds use the latest stock Go 1.27.x on `PATH`.
+
+For a manual installation, download the archive for your platform from the [compiler releases](https://github.com/hayabusa-cloud/go/releases). Verify it against `SHA256SUMS` from the same release and place the extracted `go` directory at `$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}`.
+
+To build your application, run the compiler from your module directory.
+
+```bash
+# Build an application that uses lfq
+compiler="$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}"
+GOTOOLCHAIN=local GOROOT="$compiler" "$compiler/bin/go" build ./...
+```
+
+### Race Detection
+
+Run `go test -run '^Example' -v .` to check the examples or `go test ./...` for the full suite. `go test -race ./...` includes the sequential examples, excludes [concurrent examples](example_concurrent_test.go) and skips some concurrent tests. The detector cannot observe all synchronization in Atomix assembly.
+
+## Benchmarks
+
+CI runs `make bench-ci` on native Linux amd64 and arm64 with the Atomix compiler and `GOMAXPROCS=2`. Each Actions summary shows the median of ten samples for session handoff and retry, an enqueue/dequeue pair on each of the four default indirect queues, and `SPMCIndirectSeq` with concurrent consumers. The workflow artifacts contain the raw samples.
+
+`Handoff` transfers one value between two goroutines through the four-slot SPSC data queue used by `sess` or a buffered Go channel of the same capacity. Both use `iox.Backoff` on a full or empty queue. `ns/op` includes that wait time, and `waits/op` counts waits on both sides per delivered value.
+
+`FullRetry` measures a failed enqueue on a full queue, one dequeue, and a successful retry in a single goroutine. Run `make bench-session` for the session cases or `make bench` for the full suite.
+
+On amd64 and arm64, the following benchmarks compare `SPSC[uintptr]` (Go) and `SPSCIndirect` (assembly) in one goroutine. `EnqueueDequeue` times one enqueue followed by one dequeue. `EnqueueWithBatchDrain` reports time per enqueue, including the cost of draining the queue every 1,024 enqueues. The typed queue clears each slot on dequeue. The indirect queue leaves the word in place until the slot is reused.
+
+```bash
+make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
+```
 
 ## Dependencies
 

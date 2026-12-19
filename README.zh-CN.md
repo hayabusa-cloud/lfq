@@ -5,92 +5,35 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/lfq/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/lfq)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**语言:** [English](README.md) | 简体中文 | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
-
 Go 语言的无锁和无等待 FIFO 队列实现。
+
+[English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
 ## 概述
 
-`lfq` 包提供了针对不同生产者/消费者模式优化的有界 FIFO 队列。每种变体都使用适合其访问模式的最有效的并发算法，确保在极高竞争下依然保持健壮和可预测的扩展性。
+`lfq` 提供有界 FIFO 队列，让生产者和消费者可以按各自的节奏工作。队列没有空位时，`Enqueue` 返回 `ErrWouldBlock`。生产者仍持有这个值，可以先处理其他工作，稍后再试。
 
-### 理论与背景
-
-`lfq` 建立在经典的并发计算研究之上，提供严格有界的、无锁（Lock-free）和无等待（Wait-free）队列：
-
-- SPSC 队列使用 **Lamport 环形缓冲区（1977）**。生产者和消费者各自写入自己的游标，每次入队或出队最多读取一次对方的游标。
-- **Scalable Circular Queue（SCQ，2019）**。泛型 FAA 队列基于 Ruslan Nikolaev 的 SCQ 算法。
-
-### `iox` 非阻塞 I/O 栈
-
-队列操作返回 `ErrWouldBlock` 时，事件循环可以先处理其他工作，稍后重试。同步调用方可以使用 `iox.Backoff` 等待。
+以容量为 2 的单生产者、单消费者队列（SPSC）为例。写入 `1` 和 `2` 后，队列已满。第一次尝试写入 `3` 时，`Enqueue` 返回 `ErrWouldBlock`。消费者取出 `1` 后，生产者再次尝试写入 `3`。
 
 ```go
-// 直接构造函数（推荐用于大多数场景）
-q := lfq.NewSPSC[Event](1024)
+q := lfq.NewSPSC[int](2)
+q.Enqueue(new(1))
+q.Enqueue(new(2))
 
-// Builder API - 根据约束自动选择算法
-q := lfq.Build[Event](lfq.New(1024).SingleProducer().SingleConsumer())  // → SPSC
-q := lfq.Build[Event](lfq.New(1024).SingleConsumer())                   // → MPSC
-q := lfq.Build[Event](lfq.New(1024).SingleProducer().Compact())         // → SPMCSeq
-q := lfq.Build[Event](lfq.New(1024).Compact())                          // → MPMCSeq
+pending := 3
+if err := q.Enqueue(&pending); lfq.IsWouldBlock(err) {
+	fmt.Println("pending", pending)  // pending 3
+	fmt.Println(q.Dequeue())         // 1 <nil>
+	fmt.Println(q.Enqueue(&pending)) // <nil>
+}
+
+fmt.Println(q.Dequeue()) // 2 <nil>
+fmt.Println(q.Dequeue()) // 3 <nil>
+v, err := q.Dequeue()
+fmt.Println(v, lfq.IsWouldBlock(err)) // 0 true
 ```
 
-## 安装
-
-```bash
-go get code.hybscloud.com/lfq
-```
-
-**要求:** Go 1.27+
-
-### 编译器要求
-
-生产构建和基准测试使用 Atomix Go 编译器。[Atomix Go](https://github.com/hayabusa-cloud/go)
-
-```bash
-# 使用 Makefile（推荐）
-make install-compiler   # Linux 的 amd64/arm64 或 macOS 的 arm64
-make build              # 使用内部函数编译器构建
-make test               # 使用内部函数编译器测试
-
-# 或从源代码构建编译器
-make install-compiler-source
-```
-
-两个安装目标默认使用 Go 1.27.x 系列最新发布的 Atomix 编译器。要选择特定版本，请设置环境变量 `COMPILER_TAG`。查询版本使用 `jq`，可通过 `GH_TOKEN` 向 GitHub 验证身份。从源码构建时，请在 `PATH` 中使用官方 Go 1.27.x 的最新版本。
-
-手动安装时，请下载对应平台的归档文件，用同一版本的 `SHA256SUMS` 校验，然后将解压出的 `go` 目录放在 `$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}`。[编译器发布页](https://github.com/hayabusa-cloud/go/releases)
-
-```bash
-# 构建使用 lfq 的应用程序
-compiler="$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}"
-GOTOOLCHAIN=local GOROOT="$compiler" "$compiler/bin/go" build ./...
-```
-
-Atomix 编译器会内联 `atomix` 操作。CI 使用标准 Go 编译器运行正确性测试。
-
-## 基准测试
-
-CI 在原生 Linux amd64 和 arm64 上使用 Atomix 编译器和 `GOMAXPROCS=2` 运行 `make bench-ci`。Actions 摘要显示每项基准十次采样的中位数，涵盖会话交接与重试、四种队列各执行一次入队和出队，以及 `SPMCIndirectSeq` 多消费者并发出队。原始样本保存在工作流产物中。
-
-`Handoff` 在两个 goroutine 之间传递一个值，分别使用 `sess` 的四槽 SPSC 数据队列和相同容量的 Go 缓冲通道。两者在队列满或空时都使用 `iox.Backoff`。`ns/op` 包含等待时间，`waits/op` 表示每传递一个值时两端等待次数之和。
-
-`FullRetry` 在单个 goroutine 中测量向已满队列入队失败、出队一个值并成功重试入队的过程。运行 `make bench-session` 可执行会话基准测试，运行 `make bench` 可执行全部基准测试。
-
-在 amd64 和 arm64 上，以下基准测试在同一个 goroutine 中比较 `SPSC[uintptr]`（Go）和 `SPSCIndirect`（汇编）。`EnqueueDequeue` 测量一次入队紧接一次出队的总耗时。`EnqueueWithBatchDrain` 给出每次入队的平均耗时，其中包括每入队 1024 次后排空队列的时间。类型化队列在出队时将槽位置零。间接队列会保留槽中的值，直到复用该槽位。
-
-```bash
-make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
-```
-
-## 队列类型
-
-| 类型 | 模式 | 进度保证 | 使用场景 |
-|------|------|---------|---------|
-| **SPSC** | 单生产者单消费者 | 无等待 | 流水线阶段、通道 |
-| **MPSC** | 多生产者单消费者 | 无锁（出队无等待） | 事件聚合、日志 |
-| **SPMC** | 单生产者多消费者 | 无锁（入队无等待） | 任务分发 |
-| **MPMC** | 多生产者多消费者 | 无锁 | 通用场景 |
+消费者随后依次取出 `2` 和 `3`。最后一次 `Dequeue` 返回 `0` 和 `ErrWouldBlock`。队列中也可能存有 `0`，所以使用返回值前要先检查错误。
 
 ### 进度保证
 
@@ -99,246 +42,85 @@ make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
 
 返回 `ErrWouldBlock` 表示本次调用已结束，没有传递元素。
 
-## 算法
+## 安装
 
-### SPSC: Lamport 环形缓冲区
+请使用 Go 1.27 或更高版本，在模块目录下执行以下命令。
 
-只有生产者推进队尾，只有消费者推进队头。双方都缓存对方的游标，每次调用最多刷新一次。入队和出队都是无等待操作，在 O(1) 步内完成。
-
-```go
-q := lfq.NewSPSC[int](1024)
-
-// 生产者
-value := 42
-fmt.Println(q.Enqueue(&value)) // <nil>
-
-// 消费者
-fmt.Println(q.Dequeue()) // 42 <nil>
-
-elem, err := q.Dequeue()
-fmt.Println(elem, lfq.IsWouldBlock(err)) // 0 true
+```bash
+go get code.hybscloud.com/lfq
 ```
 
-### MPSC/SPMC/MPMC: 基于 FAA（默认）
+生产构建和基准测试使用 [Atomix Go](#编译器要求)。CI 也会使用标准 Go 编译器验证正确性。
 
-默认的多方队列使用 fetch-and-add（FAA）在包含 `2n` 个槽位的环中预留位置。`MPMCIndirect` 和 `MPMCPtr` 按连续的槽位位置依次发布和取出值。如果预留下一个位置的调用方暂停，其他调用方可以使用该位置。
+## 队列类型
 
-- **权衡**：名义容量为 `n` 时需要 `2n` 个物理槽位。
-- **瞬时容量**：当有 `P` 个并发生产者时，在背压生效前，可能会短暂入队最多 `P-1` 个超过 `Cap()` 的额外元素。
+在 `lfq` 中，队列名称的前两个字母表示生产者的数量（`SP` 为单个，`MP` 为多个），接下来两个字母表示消费者的数量（`SC` 为单个，`MC` 为多个）。
 
-使用 `MPSC[T]`、`MPSCIndirect` 或 `MPSCPtr` 时，同时进行的 `Enqueue` 调用最多为 `Cap()` 个，已暂停的生产者仍计入其中。
+### 选择队列
 
-共享 `MPMC[T]`、`SPMC[T]`、`SPMCIndirect` 或 `SPMCPtr` 时，每批使用一个新队列，最多放入 `Cap()` 个元素，然后按[单消费者排空流程](#优雅关闭)取出。如果消费者需要在生产期间轮询，或多个消费者需要并发出队，请使用对应的 `Seq` 队列。
+先分别统计有多少个 goroutine 调用 `Enqueue` 和 `Dequeue`。下列类型化队列允许消费者在生产者仍在写入时取出元素。每行的构造函数和构建器选择同一种实现。构造函数返回指向具体队列的指针，构建器则通过 `lfq.Queue[T]` 接口返回队列。
 
-```go
-// 多生产者，单消费者
-q := lfq.NewMPSC[Event](1024)  // FAA 生产者，无等待出队
+| 生产者 | 消费者 | 构造函数 | 构建器 |
+|---|---|---|---|
+| 单个 | 单个 | `lfq.NewSPSC[T](n)` | `lfq.Build[T](lfq.New(n).SingleProducer().SingleConsumer())` |
+| 多个 | 单个 | `lfq.NewMPSC[T](n)` | `lfq.Build[T](lfq.New(n).SingleConsumer())` |
+| 单个 | 多个 | `lfq.NewSPMCSeq[T](n)` | `lfq.Build[T](lfq.New(n).SingleProducer().Compact())` |
+| 多个 | 多个 | `lfq.NewMPMCSeq[T](n)` | `lfq.Build[T](lfq.New(n).Compact())` |
 
-// 一个生产者将一批元素放入新队列
-q := lfq.NewSPMC[Task](1024)
+使用 `MPSC` 时，容量至少要等于 `Enqueue` 调用的最大并发数，暂停的调用也要计入。如果还需要严格限制队列中的元素数量，可使用 `lfq.NewMPSCSeq[T](n)`，或在单消费者的构建器上加上 `Compact()`。
 
-// 多个生产者将一批元素放入新队列
-q := lfq.NewMPMC[*Request](4096)
-```
+有多个消费者时，指定 `Compact()` 即可选择支持并发轮询的 `SPMCSeq` 或 `MPMCSeq`。默认的 `SPMC` 和 `MPMC` 要求[每个批次使用一个新队列](#用新队列处理一个批次)。[并发示例](example_concurrent_test.go)展示了如何用 `SPMCSeq` 向多个工作协程分发任务，以及如何用 `SPSC` 连接流水线的各个阶段。
 
-基于周期的槽位验证提供 ABA 安全性，无需纪元计数器或风险指针。
+### 队列实现
 
-### Indirect/Ptr 变体: 128 位原子操作
+先用 `b := lfq.New(n)` 创建一个新的[构建器](options.go)。列名中有 `SP` 就调用 `b.SingleProducer()`，有 `SC` 就调用 `b.SingleConsumer()`，然后执行对应行的构建表达式。这些设置（包括 `Compact()`）都会直接修改 `b`。
 
-Indirect 和 Ptr 队列变体（除 Compact Indirect 外的所有非 SPSC 变体）将序列号和载荷打包到单个 128 位原子操作中。这减少了缓存行争用，提高了高并发下的吞吐量。
+| 存储方式 | SPSC | MPSC | SPMC | MPMC | 构建器 |
+|---|---|---|---|---|---|
+| 类型化值 | `SPSC[T]` | `MPSC[T]` | `SPMC[T]`† | `MPMC[T]`† | `lfq.Build[T](b)` |
+| 带序号的类型化值 | — | `MPSCSeq[T]` | `SPMCSeq[T]` | `MPMCSeq[T]` | `lfq.Build[T](b.Compact())` |
+| 间接存储 | `SPSCIndirect` | `MPSCIndirect` | `SPMCIndirect`† | `MPMCIndirect` | `b.BuildIndirect()` |
+| 紧凑间接存储 | — | `MPSCCompactIndirect` | `SPMCCompactIndirect` | `MPMCCompactIndirect` | `b.Compact().BuildIndirect()` |
+| 带序号的间接存储 | — | `MPSCIndirectSeq` | `SPMCIndirectSeq` | `MPMCIndirectSeq` | 仅限直接构造 |
+| 指针 | `SPSCPtr` | `MPSCPtr` | `SPMCPtr`† | `MPMCPtr` | `b.BuildPtr()` |
+| 带序号的指针 | — | `MPSCPtrSeq` | `SPMCPtrSeq` | `MPMCPtrSeq` | `b.Compact().BuildPtr()` |
 
-对于将指针编码到 128 位槽位中的 Ptr 变体（FAA 和 PtrSeq），调用方须保留每个 Go 对象的有类型引用并保持其地址稳定，直到消费者取得所有权。
+† 共享带此标记的队列时，[每个批次使用一个新队列](#用新队列处理一个批次)，最多写入 `Cap()` 个元素。等所有生产者结束后调用 `Drain`，再由一个消费者取出全部元素。
 
-```go
-// Indirect 将序列号和值存储在同一个原子对中。
-q := lfq.NewMPMCIndirect(4096)
+`Compact()` 不改变 SPSC 的实现。在其他配置下，`b.Compact().BuildIndirect()` 会选择对[句柄有限制](#句柄和指针)的紧凑队列。要用带序号的队列传递可能重复或占满整个位宽的 `uintptr` 句柄，请直接调用 `NewMPSCIndirectSeq`、`NewSPMCIndirectSeq` 或 `NewMPMCIndirectSeq`。
 
-// Ptr - unsafe.Pointer 同样优化
-q := lfq.NewMPMCPtr(4096)
-```
+## 队列操作
 
-## Builder API
+队列接收元素后，`Enqueue` 返回 `nil`。`Dequeue` 成功时返回下一个元素和 `nil`。消费者收到的值取决于所选的[队列接口](types.go)。
 
-基于约束的自动算法选择：
+| 接口 | 生产者调用 | 消费者收到的值 |
+|---|---|---|
+| `Queue[T]` | `q.Enqueue(&v)` | 通过赋值获得的 `v` 的副本 |
+| `QueueIndirect` | `q.Enqueue(idx)` | `uintptr` 句柄，例如池中的索引 |
+| `QueuePtr` | `q.Enqueue(ptr)` | 原来的 `unsafe.Pointer` |
 
-```go
-// SPSC - 两个约束 → Lamport 环形缓冲区
-q := lfq.Build[T](lfq.New(1024).SingleProducer().SingleConsumer())
+两种操作都可能返回 `lfq.ErrWouldBlock`，即 `iox.ErrWouldBlock`。入队时收到该信号，元素仍由生产者持有。出队时收到该信号，则应忽略返回的零值，稍后再试。
 
-// MPSC - 仅单消费者
-q := lfq.Build[T](lfq.New(1024).SingleConsumer())
+### 下一个槽位仍在使用中
 
-// SPMC - 仅单生产者
-q := lfq.Build[T](lfq.New(1024).SingleProducer())
+以只有两个槽位的 [`MPMCSeq[int]`](mpmc_seq.go) 队列为例。调用方先占用一个位置，再发布值或释放槽位。第一个槽位上的操作尚未结束时，另一个调用方就可能已经完成了第二个槽位上的操作。
 
-// MPMC - 默认构建器选项
-q := lfq.Build[T](lfq.New(1024))
-```
+| 初始内容 | 并发操作 | 下一次调用的结果 |
+|---|---|---|
+| 空 | 一个生产者为 `10` 预留槽位 0 后暂停。另一个生产者在槽位 1 发布了 `11`。 | `Dequeue` 返回 `ErrWouldBlock`。第一个生产者发布后，消费者可以依次取出 `10` 和 `11`。 |
+| `10`、`11` | 一个消费者占用槽位 0 后暂停。另一个消费者取出 `11` 并释放槽位 1。 | `Enqueue` 返回 `ErrWouldBlock`。第一个消费者释放槽位 0 后，生产者可以重试。 |
 
-## 变体
+在默认的 MPSC 队列和 `MPSCSeq[T]` 中，生产者尚未完成发布时，`Dequeue` 也可能返回 `ErrWouldBlock`。在 `SPMCSeq[T]` 中，消费者尚未释放槽位时，`Enqueue` 也可能返回该信号。单次轮询无法判断生产者是否已全部结束。
 
-每种队列类型有三种变体：
+### 限制重试次数
 
-| 变体 | 元素类型 | 使用场景 |
-|------|---------|---------|
-| Generic | `[T any]` | 类型安全，通用 |
-| Indirect | `uintptr` | 基于索引的池，句柄 |
-| Ptr | `unsafe.Pointer` | 零拷贝指针传递 |
+事件循环可以先处理其他工作，稍后再试。如果消费者能够独立运行，同步生产者可以用 `iox.Backoff` 控制重试间隔。
 
-```go
-// 泛型
-q := lfq.NewMPMC[MyStruct](1024)
-
-// 间接 - 用于池索引
-q := lfq.NewMPMCIndirect(1024)
-q.Enqueue(uintptr(poolIndex))
-
-// 指向包级消息数组中元素的指针
-q := lfq.NewMPMCPtr(len(messages))
-q.Enqueue(unsafe.Pointer(&messages[i]))
-```
-
-### 紧凑模式
-
-Compact() 选择基于 CAS 的算法，使用 n 个物理槽位（而非基于 FAA 默认的 2n 个）。当内存效率比争用可扩展性更重要时使用：
-
-```go
-// 紧凑模式 - 基于 CAS，n 个槽位
-q := lfq.New(4096).Compact().BuildIndirect()
-```
-
-| 模式 | 算法 | 物理槽位数 | 使用场景 |
-|------|------|-----------|---------|
-| 默认 | 基于 FAA | 2n | 高争用，可扩展性 |
-| 紧凑 | 基于 CAS | n | 内存受限 |
-
-SPSC 变体已使用 n 个槽位的 Lamport 环形缓冲区，因此会忽略 `Compact()`。在其他拓扑中，`Compact().BuildIndirect()` 接受 63 位值。`SPMCCompactIndirect` 和 `MPMCCompactIndirect` 还要求，在多个消费者可能同时观察到这些值期间，各值必须互不相同。
-
-多个消费者需要处理重复的 `uintptr` 值时，单生产者使用 `NewSPMCIndirectSeq`，多生产者使用 `NewMPMCIndirect`。
-
-## 操作
-
-| 操作 | 返回值 | 描述 |
-|------|-------|------|
-| `Enqueue(elem)` | `error` | 入队成功时返回 `nil`，否则返回 `ErrWouldBlock` |
-| `Dequeue()` | `(T, error)` | 返回下一个元素和 `nil`，或返回零值和 `ErrWouldBlock` |
-| `Cap()` | `int` | 队列容量 |
-
-在默认的 MPSC 队列、`MPSCSeq[T]` 和 `MPMCSeq[T]` 中，生产者尚未发布队首元素时，即使后续的入队操作已经成功，`Dequeue` 也可能返回 `ErrWouldBlock`。在 `SPMCSeq[T]` 和 `MPMCSeq[T]` 中，消费者尚未释放下一个待写入的槽位时，即使后续的出队操作已经成功，`Enqueue` 也可能返回 `ErrWouldBlock`。
-
-### 错误处理
-
-SPSC 队列已满时，生产者保留未能入队的 `3`。消费者取出 `1` 后，生产者重试入队，消费者随后依次取出 `2` 和 `3`。
-
-```go
-q := lfq.NewSPSC[int](2)
-q.Enqueue(new(1))
-q.Enqueue(new(2))
-
-pending := 3
-fmt.Println(lfq.IsWouldBlock(q.Enqueue(&pending))) // true
-fmt.Println(q.Dequeue())                           // 1 <nil>
-fmt.Println(q.Enqueue(&pending))                   // <nil>
-
-for {
-	item, err := q.Dequeue()
-	if lfq.IsWouldBlock(err) {
-		break
-	}
-	fmt.Println(item)
-}
-```
-
-## 使用模式
-
-以下模式展示了如何将 `lfq` 集成到并发系统中。通过避免热路径上的内存分配并使用合适的队列变体，您可以大幅降低延迟。
-
-### 缓冲池
-
-由一个 goroutine 借用缓冲区，一个 goroutine 归还。每次 `alloc` 成功都会在空闲队列中腾出一个位置。最后一次使用缓冲区后，调用一次 `free` 归还对应的索引。
-
-```go
-const poolSize = 1024
-const bufSize = 4096
-
-pool := make([][]byte, poolSize)
-freeList := lfq.NewSPSCIndirect(len(pool))
-for i := range pool {
-	pool[i] = make([]byte, bufSize)
-	freeList.Enqueue(uintptr(i))
-}
-
-alloc := func() ([]byte, uintptr, bool) {
-	idx, err := freeList.Dequeue()
-	if err != nil {
-		return nil, 0, false
-	}
-	return pool[idx], idx, true
-}
-free := func(idx uintptr) {
-	freeList.Enqueue(idx)
-}
-
-if buf, idx, ok := alloc(); ok {
-	copy(buf, "hello")
-	free(idx)
-}
-```
-
-### 事件聚合
-
-聚合器在服务运行期间持续工作。每个生产者保留当前读数，直到成功入队。
-
-```go
-type Event struct {
-	Source    string
-	Timestamp time.Time
-	Data      any
-}
-
-// 多源 → 单处理器
-events := lfq.NewMPSC[Event](max(8192, len(sensors)))
-
-// 事件源（多生产者）
-for sensor := range slices.Values(sensors) {
-	go func(s Sensor) {
-		var backoff iox.Backoff
-		for reading := range s.Readings() {
-			ev := Event{
-				Source:    s.Name(),
-				Timestamp: time.Now(),
-				Data:      reading,
-			}
-			for events.Enqueue(&ev) != nil {
-				backoff.Wait()
-			}
-			backoff.Reset()
-		}
-	}(sensor)
-}
-
-// 单聚合器（单消费者）
-go func() {
-	var backoff iox.Backoff
-	for {
-		ev, err := events.Dequeue()
-		if err != nil {
-			backoff.Wait()
-			continue
-		}
-		backoff.Reset()
-		aggregate(ev)
-	}
-}()
-```
-
-### 背压处理
-
-调用方可定义 `func EnqueueWithRetry(q lfq.Queue[Item], item Item, maxAttempts int) bool`。首次入队也计入 `maxAttempts`，上限为零时立即返回 `false`。
+以下是 `func offer(q lfq.Producer[int], item int, attempts int) bool` 的函数体。首次尝试计入总次数。次数为零时立即返回 `false`。
 
 ```go
 var backoff iox.Backoff
-for attempt := range maxAttempts {
+for attempt := range attempts {
 	if attempt > 0 {
 		backoff.Wait()
 	}
@@ -349,91 +131,227 @@ for attempt := range maxAttempts {
 return false
 ```
 
-### 优雅关闭
+如果 `offer` 返回 `false`，元素仍由调用方持有。多个元素共用一个退避对象时，每次成功后都应调用 `Reset`。
 
-要从新初始化的队列中取出一批数据，先等待每个生产者的最后一次 `Enqueue()` 调用返回。如果队列支持 `Drain()`，此时调用它。随后由一个消费者首次调用 `Dequeue()`，并继续出队，直到收到 `ErrWouldBlock`。
+### 边接收边汇总事件
+
+三个数据源各自向同一个消费者发送读数 `1`、`2` 和 `3`。每个数据源同一时间最多有一次 `Enqueue` 调用。`NewMPSC` 将请求的容量从 3 向上取整到 4，足以让三个生产者同时入队。
 
 ```go
-// 生产者协程结束
-prodWg.Wait()
-
-// 如果用 Init 初始化了队列变量，请用该变量的地址作为 q。
-if d, ok := any(q).(lfq.Drainer); ok {
-	d.Drain()
+type Event struct {
+	Source int
+	Value  int
 }
 
-// 持续出队，直到队列报告为空。
+const sources = 3
+const readings = 3
+
+q := lfq.NewMPSC[Event](sources)
+var wg sync.WaitGroup
+for source := range sources {
+	wg.Go(func() {
+		var backoff iox.Backoff
+		for i := 1; i <= readings; i++ {
+			ev := Event{Source: source, Value: i}
+			for lfq.IsWouldBlock(q.Enqueue(&ev)) {
+				backoff.Wait()
+			}
+			backoff.Reset()
+		}
+	})
+}
+
+var backoff iox.Backoff
+var totals [sources]int
+var count int
+for count < sources*readings {
+	ev, err := q.Dequeue()
+	if lfq.IsWouldBlock(err) {
+		backoff.Wait()
+		continue
+	}
+	backoff.Reset()
+	totals[ev.Source] += ev.Value
+	count++
+}
+wg.Wait()
+fmt.Println(totals) // [6 6 6]
+```
+
+只有消费者会更新 `totals`。它在成功取出九个事件后结束循环，暂时取不到事件时，计数和各项总和都保持不变。如果在第一次出队前就调用 `wg.Wait()`，生产者可能一直等不到空位。
+
+对于长度未知的数据流，可以让另一个 goroutine 等待所有生产者结束，再通知 `MPSC` 的消费者。在此期间，消费者继续取出元素。收到通知后，消费者还要调用 `Dequeue` 直到返回 `ErrWouldBlock`，因为通知前的最后一次轮询可能错过最后一个元素。
+
+### 用新队列处理一个批次
+
+共享 `SPMC[T]`、`MPMC[T]`、`SPMCIndirect` 或 `SPMCPtr` 时，每个批次都要使用新队列，最多写入 `Cap()` 个元素。等待所有生产者的最后一次 `Enqueue` 返回，**在第一次出队前**调用 `Drain`，随后由同一个消费者持续取出元素，直到收到 `ErrWouldBlock`。
+
+`lfq.Build[T]` 返回的 `lfq.Queue[T]` 接口没有 `Drain` 方法。这里用 `lfq.NewMPMC[string](4)` 取得 `*lfq.MPMC[string]`，消费者可以直接调用 `q.Drain()`。
+
+```go
+q := lfq.NewMPMC[string](4)
+var wg sync.WaitGroup
+for id := range 3 {
+	wg.Go(func() {
+		msg := fmt.Sprintf("msg from producer %d", id)
+		if err := q.Enqueue(&msg); err != nil {
+			fmt.Println(err)
+		}
+	})
+}
+
+wg.Wait()
+q.Drain()
 for {
-	item, err := q.Dequeue()
-	if err != nil {
+	msg, err := q.Dequeue()
+	if lfq.IsWouldBlock(err) {
 		break
 	}
-	process(item)
+	fmt.Println(msg)
 }
 ```
 
-`Drain()` 会禁用基于 FAA 的泛型 MPMC 队列和 SPMC 队列的出队阈值。在基于 FAA 的 MPSC 队列中，它表示生产已经结束。对 `MPMCIndirect` 和 `MPMCPtr` 调用 `Drain()` 没有任何效果。SPSC 队列可以直接出队。
+队列能容纳全部三条消息，因此 `wg.Wait()` 可以在第一次出队前返回。消息顺序取决于生产者的执行顺序。`Drain` 关闭出队阈值检查，`Dequeue` 逐条取出消息。
 
-## 如何选择队列
+根据 [`Drainer` 的约定](types.go)，`Drain` 对默认的 MPSC 队列只起提示作用，对 `MPMCIndirect` 和 `MPMCPtr` 则不执行任何操作。
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         有多少生产者？                          │
-│                                                                 │
-│      ┌──────────────────┐          ┌────────────────────┐       │
-│      │   一个 (SPSC/    │          │    多个 (MPMC/     │       │
-│      │   SPMC)          │          │    MPSC)           │       │
-│      └────────┬─────────┘          └─────────┬──────────┘       │
-│               │                               │                 │
-│               ▼                               ▼                 │
-│   ┌──────────────────┐              ┌──────────────────┐        │
-│   │ 一个消费者？     │              │ 一个消费者？     │        │
-│   └────────┬─────────┘              └────────┬─────────┘        │
-│    是      │     否                  是      │     否           │
-│     │      │      │                   │      │      │           │
-│     ▼      │      ▼                   ▼      │      ▼           │
-│  SPSC[T]   │  SPMCSeq[T]           MPSC[T]   │  MPMCSeq[T]      │
-│            │                                 │                  │
-└────────────┴─────────────────────────────────┴──────────────────┘
+## 缓冲区的所有权
 
-变体选择：
-• Generic [T]     → 类型安全，值拷贝语义
-• Indirect        → 池索引，缓冲区偏移量 (uintptr)
-• Ptr             → 零拷贝对象传递 (unsafe.Pointer)
-```
+出队成功后，队列中的槽位就空出来了，但消费者可能还在使用该元素指向的数据。
 
-### 容量
+### 队列复制的内容
 
-容量向上取整到下一个 2 的幂次方：
+`Enqueue(&msg)` 成功时，队列通过赋值复制 `msg`。生产者可以立即给变量重新赋值。对于切片，副本有自己的长度和容量，但两个切片仍指向同一个底层数组。
 
 ```go
-q := lfq.NewMPMC[int](3)     // 实际容量: 4
-q := lfq.NewMPMC[int](4)     // 实际容量: 4
-q := lfq.NewMPMC[int](1000)  // 实际容量: 1024
-q := lfq.NewMPMC[int](1024)  // 实际容量: 1024
+q := lfq.NewSPSC[[]byte](2)
+buf := []byte("go")
+msg := buf
+fmt.Println(q.Enqueue(&msg)) // <nil>
+
+msg = msg[:1]
+received, err := q.Dequeue()
+fmt.Println(string(msg), string(received), err) // g go <nil>
+
+received[0] = 'G'
+fmt.Println(string(buf)) // Go
 ```
 
-最小容量为 `2`。当 `capacity < 2` 时，构造函数会 panic。
+缩短 `msg` 后，`received` 的长度仍然是 2。通过 `received` 写入数据时，`buf` 的内容会从 `go` 变成 `Go`。**消费者用完缓冲区后，生产者才能覆盖其中的数据。** 消费者可以通过[第二个队列](#将缓冲区归还给池)通知生产者何时可以复用缓冲区。
 
-## 内存布局
+### 句柄和指针
 
-所有队列使用缓存行填充（64 字节）防止伪共享：
+一个生产者写入、多个消费者同时轮询时，传递句柄用 `NewSPMCIndirectSeq`，传递指针用 `NewSPMCPtrSeq`。
+
+- **句柄。** 除 SPSC 外，`Compact().BuildIndirect()` 接受包括零在内的 63 位句柄。有多个消费者时，只要还有消费者可能观察到这些句柄，就必须保持句柄互异，暂停的消费者也要考虑在内。
+- **指针。** 指针入队成功后，将对象交给消费者使用。采用打包存储的指针队列只保存地址的位表示。交接完成前，请保留对每个 Go 对象的类型化引用并确保其地址稳定。[指针示例](example_test.go)使用 `runtime.Pinner` 固定数组。
+
+### 将缓冲区归还给池
+
+[缓冲池示例](example_test.go)用两个队列传递索引。生产者从 `free` 取出索引，填好缓冲区后把索引放入 `ready`。消费者完成最后一次读取后，将索引归还给 `free`。这里让生产者和消费者轮流操作，便于看清索引 `0` 何时可以再次使用。
 
 ```go
-type MPMC[T any] struct {
-    _        [64]byte      // 填充
-    tail     atomix.Uint64 // 生产者索引
-    _        [64]byte      // 填充
-    head     atomix.Uint64 // 消费者索引
-    _        [64]byte      // 填充
-    buffer   []slot[T]
-    // ...
+var pool [2][5]byte
+free := lfq.NewSPSCIndirect(len(pool))
+ready := lfq.NewSPSCIndirect(len(pool))
+for i := range pool {
+	free.Enqueue(uintptr(i))
+}
+
+for _, word := range []string{"hello", "world"} {
+	idx, _ := free.Dequeue()
+	copy(pool[idx][:], word)
+	ready.Enqueue(idx)
+}
+
+idx, _ := ready.Dequeue()
+_, err := free.Dequeue()
+fmt.Println(lfq.IsWouldBlock(err)) // true
+fmt.Println(string(pool[idx][:]))  // hello
+free.Enqueue(idx)
+
+reused, _ := free.Dequeue()
+fmt.Println(reused) // 0
+copy(pool[reused][:], "again")
+ready.Enqueue(reused)
+
+for range 2 {
+	idx, _ := ready.Dequeue()
+	fmt.Println(string(pool[idx][:]))
+	free.Enqueue(idx)
 }
 ```
 
-## 竞态检测
+从 `ready` 取出 `hello` 对应的索引后，`free` 仍然是空的。消费者归还索引 `0` 后，生产者就能用 `again` 覆盖 `hello`。最后两次读取依次输出 `world` 和 `again`。
 
-Go 的竞态检测器无法观察 `atomix` 汇编实现中的所有同步操作。运行 `go test -race ./...` 可执行带竞态检测的测试。运行 `go test ./...` 还会执行竞态检测模式下跳过的并发测试和示例。
+两个队列都能容纳池中的全部索引。每个借出的索引恰好归还一次，就能保证归还时总有空位。生产者和消费者并发运行时，使用取出的索引前应先检查是否返回了 `ErrWouldBlock`，因为零也是有效索引。
+
+## 容量与算法
+
+请求的容量小于 2 时，构造函数会触发 panic。其余容量向上取整到 2 的幂。例如，请求容量为 1,000 时，`Cap() == 1024`。队列不提供 `Len` 方法。请根据每次操作的返回结果判断是否成功传递了元素。
+
+- **SPSC** 使用含 `n` 个槽位的 Lamport 环形缓冲区（1977 年），容量为 `n`。生产者写入值后推进队尾游标。消费者读取并清空类型化槽位后推进队头游标。每次调用最多刷新一次对端游标的缓存。入队和出队都是无等待操作。类型化 SPSC 队列的 64 位游标回绕前，应停止使用该队列。
+- **默认的 MPSC 队列**用原子加法（FAA）预留位置。`MPSC[T]`、`MPSCIndirect` 和 `MPSCPtr` 中同时进行的 `Enqueue` 调用最多为 `Cap()` 个，暂停的调用也要计入。`P` 个生产者并发入队时，队列可能暂时多接收至多 `P-1` 个元素。
+- **FAA 环形缓冲区**用于除 SPSC 以外的所有默认队列，每个队列有 `2n` 个物理槽位。类型化的 `MPMC` 和 `SPMC` 使用轮次标记，设计源于 Nikolaev 的可扩展循环队列（SCQ，2019 年）。
+- **紧凑模式**对 SPSC 以外的队列使用比较并交换（CAS）和 `n` 个槽位。槽位大小取决于载荷和元数据。`Compact()` 对 SPSC 没有影响。
+
+`MPMCIndirect` 和 `MPMCPtr` 通过 128 位 CAS 同时发布值和槽位的代次。如果一个生产者领取票号后暂停，另一个生产者仍可在该位置发布值。多个生产者并发入队时，元素数量可能超过标称容量。
+
+[队列模型](spec/README.md)列出了检查的调度情形和范围。
+
+### 环形缓冲区的存储开销
+
+请求的容量同为 1,000 时，以下三种队列的 `Cap()` 相同，底层数组的大小却有所不同。表中不计队列对象本身和内存分配器的额外开销。
+
+| 队列 | 物理槽位数 | 每个槽位的字节数 | 数组大小 |
+|---|---|---|---|
+| [`SPSC[int64]`](spsc.go) | 1,024 | 8 | 8 KiB |
+| [`MPSC[int64]`](mpsc.go) | 2,048 | 72 | 144 KiB |
+| [`MPSCSeq[int64]`](mpsc_seq.go) | 1,024 | 72 | 72 KiB |
+
+`SPSC[int64]` 直接存储值。两种 MPSC 队列的每个槽位还包含 8 字节的标记和 56 字节的填充。换用其他元素类型时，还要考虑 `T` 的大小和对齐要求。
+
+## 构建与测试
+
+### 编译器要求
+
+[Atomix Go 编译器](https://github.com/hayabusa-cloud/go)会内联 `atomix` 操作。在 Linux amd64、Linux arm64 和 macOS arm64 上，可以在 `lfq` 仓库根目录运行以下命令，安装编译器、构建包并执行测试。
+
+```bash
+make install-compiler
+make build
+make test
+```
+
+要从源码构建编译器，请改用 `make install-compiler-source`。两个目标默认使用 Go 1.27.x 系列最新发布的 Atomix 编译器。要选择特定版本，请设置环境变量 `COMPILER_TAG`。查询版本使用 `jq`，可通过 `GH_TOKEN` 向 GitHub 验证身份。从源码构建时，请在 `PATH` 中使用官方 Go 1.27.x 的最新版本。
+
+手动安装时，请在[编译器发布页](https://github.com/hayabusa-cloud/go/releases)下载对应平台的归档文件，用同一版本的 `SHA256SUMS` 校验，然后将解压出的 `go` 目录放在 `$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}`。
+
+构建应用程序时，在应用的模块目录下调用该编译器。
+
+```bash
+# 构建使用 lfq 的应用程序
+compiler="$HOME/sdk/${COMPILER_TAG:-go1.27-atomix}"
+GOTOOLCHAIN=local GOROOT="$compiler" "$compiler/bin/go" build ./...
+```
+
+### 竞态检测
+
+运行 `go test -run '^Example' -v .` 检查示例，或运行 `go test ./...` 执行完整测试。`go test -race ./...` 包含顺序执行的示例，排除[并发示例](example_concurrent_test.go)，并跳过部分并发测试。竞态检测器无法观察到 Atomix 汇编代码中的所有同步操作。
+
+## 基准测试
+
+CI 在原生 Linux amd64 和 arm64 上使用 Atomix 编译器和 `GOMAXPROCS=2` 运行 `make bench-ci`。Actions 摘要显示每项基准十次采样的中位数，涵盖会话交接与重试、四种默认间接队列各执行一次入队和出队，以及 `SPMCIndirectSeq` 多消费者并发出队。原始样本保存在工作流产物中。
+
+`Handoff` 在两个 goroutine 之间传递一个值，分别使用 `sess` 的四槽 SPSC 数据队列和相同容量的 Go 缓冲通道。两者在队列满或空时都使用 `iox.Backoff`。`ns/op` 包含等待时间，`waits/op` 表示每传递一个值时两端等待次数之和。
+
+`FullRetry` 在单个 goroutine 中测量向已满队列入队失败、出队一个值并成功重试入队的过程。运行 `make bench-session` 可执行会话基准测试，运行 `make bench` 可执行全部基准测试。
+
+在 amd64 和 arm64 上，以下基准测试在同一个 goroutine 中比较 `SPSC[uintptr]`（Go）和 `SPSCIndirect`（汇编）。`EnqueueDequeue` 测量一次入队紧接一次出队的总耗时。`EnqueueWithBatchDrain` 给出每次入队的平均耗时，其中包括每入队 1024 次后排空队列的时间。类型化队列在出队时将槽位置零。间接队列会保留槽中的值，直到复用该槽位。
+
+```bash
+make bench-ci BENCH_PATTERN='^BenchmarkSPSC(TypedGo|IndirectAsm)'
+```
 
 ## 依赖
 

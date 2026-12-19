@@ -15,13 +15,12 @@ import (
 // When sharing the queue, follow the batch protocol in [Drainer].
 // Use [MPMCSeq] for live polling or concurrent consumers.
 //
-// Based on the SCQ (Scalable Circular Queue) algorithm by Nikolaev (DISC 2019).
-// Uses Fetch-And-Add to blindly increment position counters, requiring 2n
-// physical slots for capacity n. This approach scales better under high
-// contention compared to CAS-based alternatives.
-//
-// Cycle-based slot validation provides ABA safety: each slot tracks which
-// "cycle" (round) it belongs to via cycle = position / capacity.
+// This ring uses fetch-and-add position counters and cycle tags derived
+// from Nikolaev's SCQ. For capacity n it uses 2n physical slots. The tag
+// distinguishes successive uses of the same slot. A producer reserves its
+// position before publishing the value. An early dequeue can skip a position
+// whose producer is still writing. Wait for all producers, then call [MPMC.Drain]
+// before the first dequeue.
 //
 // Each slot holds a value of type T, an 8-byte cycle tag, and 56 bytes of padding.
 type MPMC[T any] struct {
@@ -48,7 +47,7 @@ type mpmcSlot[T any] struct {
 
 // NewMPMC creates a new FAA-based MPMC queue.
 // Capacity rounds up to the next power of 2.
-// Physical slot count is 2n for capacity n (SCQ requirement).
+// Use a fresh queue for each shared batch. See [Drainer].
 func NewMPMC[T any](capacity int) *MPMC[T] {
 	q := &MPMC[T]{}
 	q.Init(capacity)

@@ -4,10 +4,8 @@
 
 //go:build !race
 
-// This file contains examples with concurrent producer/consumer goroutines.
-// These trigger false positives with Go's race detector because lock-free
-// queue synchronization uses atomic sequences that the detector cannot see.
-// The examples are correct; they're excluded from race testing.
+// Concurrent examples use Atomix synchronization that the race detector
+// cannot fully observe. Sequential examples stay in both builds.
 
 package lfq_test
 
@@ -20,46 +18,125 @@ import (
 	"code.hybscloud.com/lfq"
 )
 
-// Example_workerPool demonstrates a worker pool pattern using MPMC.
-func Example_workerPool() {
-	type Job struct {
-		ID     int
-		Input  int
-		Result int
+// ExampleNewMPMC drains one fresh batch with a single consumer.
+func ExampleNewMPMC() {
+	// The entire batch must fit before the first dequeue.
+	q := lfq.NewMPMC[string](4)
+	var wg sync.WaitGroup
+	for id := range 3 {
+		wg.Go(func() {
+			msg := fmt.Sprintf("msg from producer %d", id)
+			if err := q.Enqueue(&msg); err != nil {
+				fmt.Println(err)
+			}
+		})
 	}
 
-	// Job queue and results
-	jobs := lfq.NewMPMCSeq[Job](16)
+	wg.Wait() // Every final Enqueue has returned.
+	q.Drain()
+	for {
+		msg, err := q.Dequeue()
+		if lfq.IsWouldBlock(err) {
+			break
+		}
+		fmt.Println(msg)
+	}
+
+	// Unordered output:
+	// msg from producer 0
+	// msg from producer 1
+	// msg from producer 2
+}
+
+// ExampleMPSC_eventAggregation consumes events while three sources publish.
+func ExampleMPSC_eventAggregation() {
+	type Event struct {
+		Source int
+		Value  int
+	}
+
+	const sources = 3
+	const readings = 3
+
+	// Allow one outstanding enqueue per source, including paused sources.
+	q := lfq.NewMPSC[Event](sources)
+	var wg sync.WaitGroup
+	for source := range sources {
+		wg.Go(func() {
+			var backoff iox.Backoff
+			for i := 1; i <= readings; i++ {
+				ev := Event{Source: source, Value: i}
+				for lfq.IsWouldBlock(q.Enqueue(&ev)) {
+					backoff.Wait()
+				}
+				backoff.Reset()
+			}
+		})
+	}
+
+	// Only the consumer updates the totals. A temporary gap leaves them unchanged.
+	var backoff iox.Backoff
+	var totals [sources]int
+	var count int
+	for count < sources*readings {
+		ev, err := q.Dequeue()
+		if lfq.IsWouldBlock(err) {
+			backoff.Wait()
+			continue
+		}
+		backoff.Reset()
+		totals[ev.Source] += ev.Value
+		count++
+	}
+	wg.Wait()
+	var sum int
+	for source, total := range totals {
+		fmt.Println("Source", source, "total", total)
+		sum += total
+	}
+	fmt.Printf("Total events: %d, Sum of values: %d\n", count, sum)
+
+	// Output:
+	// Source 0 total 6
+	// Source 1 total 6
+	// Source 2 total 6
+	// Total events: 9, Sum of values: 18
+}
+
+// Example_workerPool lets three workers poll while one producer submits jobs.
+func Example_workerPool() {
+	type Job struct {
+		ID    int
+		Input int
+	}
+
+	jobs := lfq.NewSPMCSeq[Job](4)
 	results := make([]int, 5)
 	var wg sync.WaitGroup
 	var completed atomix.Int32
 
 	// Start 3 workers
-	for w := range 3 {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
+	for range 3 {
+		wg.Go(func() {
 			backoff := iox.Backoff{}
-			for completed.Load() < 5 {
+			for completed.Load() < int32(len(results)) {
 				job, err := jobs.Dequeue()
-				if err != nil {
+				if lfq.IsWouldBlock(err) {
 					backoff.Wait()
 					continue
 				}
 				backoff.Reset()
-				// Process job: square the input
-				job.Result = job.Input * job.Input
-				results[job.ID] = job.Result
+				results[job.ID] = job.Input * job.Input
 				completed.Add(1)
 			}
-		}(w)
+		})
 	}
 
 	// Submit 5 jobs
 	backoff := iox.Backoff{}
-	for i := range 5 {
+	for i := range results {
 		job := Job{ID: i, Input: i + 1}
-		for jobs.Enqueue(&job) != nil {
+		for lfq.IsWouldBlock(jobs.Enqueue(&job)) {
 			backoff.Wait()
 		}
 		backoff.Reset()

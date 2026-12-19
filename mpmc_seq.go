@@ -11,15 +11,15 @@ import (
 
 // MPMCSeq is a CAS-based multi-producer multi-consumer bounded queue.
 //
-// Uses per-slot sequence numbers which provide:
-//   - Full ABA safety via sequence-based validation
-//   - Works with both distinct and non-distinct values
-//   - Good performance under moderate contention
+// Producers and consumers use CAS to claim positions. A slot's sequence
+// distinguishes publication from reservation, even for duplicate values.
+// A paused caller can delay the next transfer. Other callers can finish
+// with [ErrWouldBlock] while the slot is being published or released.
 //
-// This is the Compact variant using n slots (vs 2n for FAA-based default).
-// Use [MPMC] for batches with a single draining consumer.
+// Use [MPMC] for a fresh batch with a single draining consumer.
 //
-// Memory: n slots (16+ bytes per slot)
+// For capacity n the ring has n slots. Each holds T, an 8-byte sequence
+// number and 56 bytes of padding.
 type MPMCSeq[T any] struct {
 	_        pad
 	tail     atomix.Uint64 // Producer index

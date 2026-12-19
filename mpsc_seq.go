@@ -11,12 +11,11 @@ import (
 
 // MPSCSeq is a CAS-based multi-producer single-consumer bounded queue.
 //
-// Producers use CAS to claim slots. The single consumer reads sequentially.
+// Producers use CAS to reserve positions. The single consumer reads them
+// in order. Use [MPSC] for the default fetch-and-add ring.
 //
-// This is the Compact variant using n slots (vs 2n for FAA-based default).
-// Use NewMPSC for the default FAA-based implementation with better scalability.
-//
-// Memory: n slots (16 bytes per slot)
+// For capacity n the ring has n slots. Each holds T, an 8-byte sequence
+// number and 56 bytes of padding.
 type MPSCSeq[T any] struct {
 	_        pad
 	head     atomix.Uint64 // Consumer reads from here

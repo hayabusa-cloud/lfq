@@ -12,11 +12,11 @@ import (
 
 // SPSC is a single-producer single-consumer bounded queue.
 //
-// Based on Lamport's ring buffer with cached index optimization.
-// The producer caches the consumer's dequeue index, and vice versa,
-// reducing cross-core cache line traffic.
+// In this Lamport ring the producer owns the tail and the consumer owns
+// the head. Each operation refreshes its cached view of the other cursor
+// at most once. Both operations are wait-free.
 //
-// Memory: O(capacity) with minimal per-slot overhead
+// A ring of capacity n has n slots. Retire it before its 64-bit cursors wrap.
 type SPSC[T any] struct {
 	_          pad
 	head       atomix.Uint64 // Consumer reads from here
@@ -51,8 +51,8 @@ func (q *SPSC[T]) Init(capacity int) {
 	q.mask = n - 1
 }
 
-// Enqueue adds an element to the queue (producer only).
-// Returns ErrWouldBlock if the queue is full.
+// Enqueue copies *elem by assignment. If the ring is full, it returns
+// [ErrWouldBlock] and the producer retains the item.
 func (q *SPSC[T]) Enqueue(elem *T) error {
 	tail := q.tail.LoadRelaxed()
 	if tail-q.cachedHead > q.mask {
@@ -67,8 +67,8 @@ func (q *SPSC[T]) Enqueue(elem *T) error {
 	return nil
 }
 
-// Dequeue removes and returns an element (consumer only).
-// Returns (zero-value, ErrWouldBlock) if the queue is empty.
+// Dequeue returns the next value and clears its slot. If the ring is empty,
+// it returns the zero value and [ErrWouldBlock].
 func (q *SPSC[T]) Dequeue() (T, error) {
 	head := q.head.LoadRelaxed()
 	if head >= q.cachedTail {

@@ -19,42 +19,21 @@ type Options struct {
 	capacity int
 }
 
-// Builder creates queues with fluent configuration.
-//
-// Builder provides a fluent API for configuring and creating queues.
-// The builder automatically selects the algorithm based on
-// producer/consumer constraints and performance hints.
-//
-// Example:
-//
-//	// SPSC queue (optimal for single producer/consumer)
-//	q := lfq.BuildSPSC[Event](lfq.New(1024).SingleProducer().SingleConsumer())
-//
-//	// MPMC queue for a batch
-//	q := lfq.BuildMPMC[Request](lfq.New(4096))
-//
-//	// Compact indirect queue for memory efficiency
-//	q := lfq.New(8192).Compact().BuildIndirect()
+// Builder selects a queue by its producer and consumer counts.
+// Each method configures the same builder. Use [Build] for typed values,
+// [Builder.BuildIndirect] for handles or [Builder.BuildPtr] for pointers.
 type Builder struct {
 	opts Options
 }
 
-// New creates a queue builder with the given capacity.
+// New creates a builder for the requested capacity. It panics for values
+// below two. The queue rounds its capacity up to a power of two.
 //
-// Capacity rounds up to the next power of 2.
-// For example, capacity=4 results in actual capacity=4, capacity=1000 results
-// in actual capacity=1024.
+// By default, [Build] selects [MPMC] for a fresh batch. For example, to
+// let several workers poll a single producer's queue while it is active:
 //
-// Panics if capacity < 2.
-//
-// Example:
-//
-//	// Create builder, then configure and build
-//	b := lfq.New(1024)
-//	q := lfq.BuildSPSC[int](b.SingleProducer().SingleConsumer())
-//
-//	// Or chain directly
-//	q := lfq.BuildMPMC[int](lfq.New(1024))
+//	jobs := lfq.Build[int](lfq.New(1000).SingleProducer().Compact())
+//	fmt.Println(jobs.Cap()) // 1024
 func New(capacity int) *Builder {
 	if capacity < 2 {
 		panic("lfq: capacity must be >= 2")
@@ -80,26 +59,29 @@ func (b *Builder) SingleConsumer() *Builder {
 // For rounded capacity n, these queues use n slots in compact mode and
 // 2n slots in the default FAA ring. The bytes per slot depend on the queue type.
 //
-// SPSC always uses its n-slot Lamport ring.
+// SPSC always uses its n-slot Lamport ring. For other topologies, Compact
+// selects a sequence queue for typed values and pointers. Compact indirect
+// queues have additional handle restrictions. See [Builder.BuildIndirect].
 func (b *Builder) Compact() *Builder {
 	b.opts.compact = true
 	return b
 }
 
-// Build creates a Queue[T] with automatic algorithm selection.
+// Build creates a typed queue using the builder's producer and consumer counts.
 //
-// Algorithm selection:
+//	Builder settings                   Default    Compact
+//	SingleProducer + SingleConsumer    SPSC       SPSC
+//	SingleConsumer                     MPSC       MPSCSeq
+//	SingleProducer                     SPMC       SPMCSeq
+//	Neither                            MPMC       MPMCSeq
 //
-//	SingleProducer + SingleConsumer → SPSC (Lamport ring buffer)
-//	SingleProducer only             → SPMC (FAA default, CAS if Compact)
-//	SingleConsumer only             → MPSC (FAA default, CAS if Compact)
-//	Neither                         → MPMC (FAA default, CAS if Compact)
+// Shared [SPMC] and [MPMC] queues require the fresh-batch protocol in
+// [Drainer]. Use [Builder.Compact] for live polling with multiple consumers.
+// For [MPSC], count paused producers toward the Cap() limit on overlapping
+// enqueues.
 //
-// See [Builder.Compact] for physical slot counts.
-//
-// [BuildSPSC] returns *SPSC[T]. [BuildMPSC], [BuildSPMC], and [BuildMPMC]
-// return Queue[T]. Use a direct constructor such as [NewMPSC] when you need
-// the concrete type.
+// [BuildSPSC], [BuildMPSC], [BuildSPMC] and [BuildMPMC] check the settings
+// for the requested topology. Direct constructors return concrete types.
 func Build[T any](b *Builder) Queue[T] {
 	switch {
 	case b.opts.singleProducer && b.opts.singleConsumer:
@@ -140,7 +122,7 @@ func BuildMPSC[T any](b *Builder) Queue[T] {
 	return NewMPSC[T](b.opts.capacity)
 }
 
-// BuildSPMC creates an SPMC queue with compile-time type safety.
+// BuildSPMC returns [SPMC] for a fresh batch or [SPMCSeq] with [Builder.Compact].
 // Panics if builder is not configured with SingleProducer() only.
 func BuildSPMC[T any](b *Builder) Queue[T] {
 	if !b.opts.singleProducer || b.opts.singleConsumer {
@@ -152,7 +134,7 @@ func BuildSPMC[T any](b *Builder) Queue[T] {
 	return NewSPMC[T](b.opts.capacity)
 }
 
-// BuildMPMC creates an MPMC queue with compile-time type safety.
+// BuildMPMC returns [MPMC] for a fresh batch or [MPMCSeq] with [Builder.Compact].
 // Panics if builder has any constraints set.
 func BuildMPMC[T any](b *Builder) Queue[T] {
 	if b.opts.singleProducer || b.opts.singleConsumer {
@@ -171,8 +153,11 @@ func BuildMPMC[T any](b *Builder) Queue[T] {
 //   - Compact() → CAS-based algorithms (n slots, values limited to 63 bits)
 //   - Default → FAA-based algorithms (2n slots)
 //
-// Compact SPMC/MPMC indirect queues also require caller-side distinct values
-// while values may be observed by concurrent consumers.
+// The default [SPMCIndirect] requires the batch protocol in [Drainer].
+// [SPMCCompactIndirect] and [MPMCCompactIndirect] require distinct handles
+// while concurrent consumers can observe them, including paused consumers.
+// For repeated or full-width handles, use [NewSPMCIndirectSeq] or
+// [NewMPMCIndirectSeq] directly.
 func (b *Builder) BuildIndirect() QueueIndirect {
 	switch {
 	case b.opts.singleProducer && b.opts.singleConsumer:
@@ -214,8 +199,9 @@ func (b *Builder) BuildIndirectMPSC() QueueIndirect {
 
 // BuildIndirectSPMC creates an SPMC queue for uintptr values.
 //
-// With Compact(), the returned compact indirect queue requires caller-side
-// distinct values while values may be observed by concurrent consumers.
+// The default [SPMCIndirect] requires the batch protocol in [Drainer].
+// Compact selects [SPMCCompactIndirect]. See [Builder.BuildIndirect] for
+// handle restrictions.
 //
 // Panics if builder is not configured with SingleProducer() only.
 func (b *Builder) BuildIndirectSPMC() QueueIndirect {
@@ -230,8 +216,9 @@ func (b *Builder) BuildIndirectSPMC() QueueIndirect {
 
 // BuildIndirectMPMC creates an MPMC queue for uintptr values.
 //
-// With Compact(), the returned compact indirect queue requires caller-side
-// distinct values while values may be observed by concurrent consumers.
+// The default [MPMCIndirect] supports full-width handles and live consumers.
+// Compact selects [MPMCCompactIndirect]. See [Builder.BuildIndirect] for
+// handle restrictions.
 //
 // Panics if builder has any constraints set.
 func (b *Builder) BuildIndirectMPMC() QueueIndirect {
@@ -244,7 +231,9 @@ func (b *Builder) BuildIndirectMPMC() QueueIndirect {
 	return NewMPMCIndirect(b.opts.capacity)
 }
 
-// BuildPtr creates a QueuePtr for unsafe.Pointer values.
+// BuildPtr creates a [QueuePtr] for unsafe.Pointer values. The default
+// [SPMCPtr] requires the batch protocol in [Drainer]. [Builder.Compact]
+// selects [SPMCPtrSeq] for live polling with one producer and many consumers.
 //
 // Algorithm selection:
 //  1. SPSC (SingleProducer + SingleConsumer) → Lamport ring buffer
@@ -289,7 +278,8 @@ func (b *Builder) BuildPtrMPSC() QueuePtr {
 	return NewMPSCPtr(b.opts.capacity)
 }
 
-// BuildPtrSPMC creates an SPMC queue for unsafe.Pointer values.
+// BuildPtrSPMC returns [SPMCPtr] for a fresh batch or [SPMCPtrSeq] with
+// [Builder.Compact]. See [QueuePtr] for the pointer lifetime requirements.
 // Panics if builder is not configured with SingleProducer() only.
 func (b *Builder) BuildPtrSPMC() QueuePtr {
 	if !b.opts.singleProducer || b.opts.singleConsumer {
