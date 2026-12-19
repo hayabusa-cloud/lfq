@@ -1,39 +1,14 @@
-# lfq - Copilot Instructions
+# Maintaining lfq
 
-Lock-free FIFO queues.
+For caller guidance, see [queue selection](../../README.md#queue-types) and [buffer handoff](../../agents/handoff.md).
 
-## Compiler Requirement
+## Build and test
 
-Use Atomix Go for local builds, production builds, and benchmarks. `make install-compiler` selects the latest Atomix Go 1.27.x release by default. [Compiler setup](../../README.md#compiler-requirement)
+Use [Atomix Go](../../README.md#compiler-requirement) for local builds, production and benchmarks. `make install-compiler` selects the latest Atomix Go 1.27.x release by default. [Correctness CI](../workflows/ci.yml) runs coverage and race builds with standard Go. Keep sequential examples in both builds.
 
-Correctness CI runs the race detector and coverage with standard Go. [CI workflow](../workflows/ci.yml)
+## Review
 
-## Quick Reference
-
-| Queue | Progress | Default | Compact |
-|-------|----------|---------------|---------------|
-| SPSC | Wait-free | n slots, cached ring | Same |
-| MPSC/SPMC/MPMC | Lock-free | 2n slots, FAA | n slots, CAS |
-
-## Review Focus
-
-Review each queue under its documented producer and consumer contract.
-
-- Memory ordering (acquire/release pairs)
-- Slot count matches algorithm (see Quick Reference)
-- Contended loops inside queue operations use `spin.Wait`.
-
-## Pitfalls
-
-- Mixing FAA slot math (2n) with CAS slot math (n)
-- Waiting for the other endpoint inside an SPSC operation
-
-## Error Handling
-
-`ErrWouldBlock` means the call transferred no item. A producer may still be publishing the next item, or a consumer may still be releasing the next slot. An event loop can retry on a later turn. A synchronous caller can wait with `iox.Backoff`. [Queue operations](../../README.md#operations)
-
-## Dependencies
-
-- `atomix` - Atomic primitives with explicit memory ordering
-- `iox` - Semantic errors
-- `spin` - Adaptive wait
+- Check the concrete queue’s producer and consumer limits, including paused calls and the [fresh-batch protocol](../../types.go). Match each acquire to the release that publishes the payload or frees the slot.
+- Check slot arithmetic against [the builder](../../options.go). For capacity `n`, SPSC and compact queues use `n` slots. The default fetch-and-add rings use `2n`. Preserve the [assembly layout](../../internal/asm/doc.go) of `SPSCIndirect`.
+- Keep SPSC calls wait-free. Use `spin.Wait` for contended internal loops. [Retry timing](../../README.md#operations) after `ErrWouldBlock` belongs to the caller.
+- For changes to slot reservation, publication or reuse, check the [queue models](../../spec/README.md) and follow a paused caller through the corresponding Go operations.

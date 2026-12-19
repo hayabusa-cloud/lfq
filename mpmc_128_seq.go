@@ -15,8 +15,8 @@ import (
 //
 // Each slot packs its sequence and value into one atomic entry.
 //
-// This is the Compact variant using n slots. Use NewMPMCIndirect for the
-// default FAA-based implementation with 2n slots and better scalability.
+// Use [NewMPMCIndirectSeq] directly for repeated or full-width values.
+// The compact MPMC builder selects [MPMCCompactIndirect].
 //
 // Entry format: [lo=sequence | hi=value]
 //
@@ -39,7 +39,7 @@ type mpmc128SeqSlot struct {
 
 // NewMPMCIndirectSeq creates a new CAS-based MPMC queue for uintptr values.
 // Capacity rounds up to the next power of 2.
-// This is the Compact variant. Use NewMPMCIndirect for the default FAA-based implementation.
+// Use [NewMPMCIndirect] for the default fetch-and-add ring.
 func NewMPMCIndirectSeq(capacity int) *MPMCIndirectSeq {
 	q := &MPMCIndirectSeq{}
 	q.Init(capacity)
@@ -126,8 +126,9 @@ func (q *MPMCIndirectSeq) Cap() int {
 //
 // Each slot packs its sequence and pointer into one atomic entry.
 //
-// This is the Compact variant using n slots. Use NewMPMCPtr for the default
-// FAA-based implementation with 2n slots and better scalability.
+// [Builder.Compact] with [Builder.BuildPtr] selects this n-slot variant
+// for multiple producers and consumers. [NewMPMCPtr] uses 2n slots.
+// Keep each Go pointee live at a stable address until its consumer takes ownership.
 //
 // Entry format: [lo=sequence | hi=pointer as uint64]
 //

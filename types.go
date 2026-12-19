@@ -6,29 +6,12 @@ package lfq
 
 import "unsafe"
 
-// Queue is the combined producer-consumer interface for a FIFO queue.
+// Queue combines a [Producer] and a [Consumer] for a bounded FIFO queue.
+// Follow the concrete queue's concurrency contract. In particular, shared
+// [SPMC] and [MPMC] queues require the batch protocol in [Drainer].
 //
-// Queue provides non-blocking Enqueue and Dequeue operations. Both operations
-// return [ErrWouldBlock] when they cannot proceed.
-//
-// The interface intentionally excludes length because accurate counts in
-// lock-free algorithms require expensive cross-core synchronization.
-// Track counts in application logic when needed.
-//
-// Example:
-//
-//	q := lfq.NewSPSC[int](1024)
-//
-//	// Enqueue
-//	if err := q.Enqueue(new(42)); err != nil {
-//	    // Handle full queue
-//	}
-//
-//	// Dequeue
-//	elem, err := q.Dequeue()
-//	if err == nil {
-//	    fmt.Println(elem)
-//	}
+// Cap reports the rounded capacity. Use the result of Enqueue or Dequeue
+// to decide whether a transfer succeeded. There is no length operation.
 type Queue[T any] interface {
 	Producer[T]
 	Consumer[T]
@@ -37,62 +20,26 @@ type Queue[T any] interface {
 
 // Producer enqueues values without blocking.
 type Producer[T any] interface {
-	// Enqueue copies *elem into the queue by assignment. It returns nil on
-	// success or [ErrWouldBlock] if the queue cannot accept the value.
+	// Enqueue copies *elem by assignment and returns nil on success.
+	// On [ErrWouldBlock], the producer retains the item and can retry it.
 	//
-	// After a successful enqueue, the producer can reassign its slice
-	// variable. The queued slice shares its backing array. The producer can
-	// overwrite those elements once the consumer has finished with them.
-	//
-	// Thread safety depends on queue type:
-	//   - SPSC: single producer only
-	//   - MPSC/MPMC: concurrent producers within the concrete queue's limits
-	//   - SPMC: single producer only
+	// After success, the producer can reassign its variable. A slice still
+	// shares its backing array with the copy. Wait for the consumer's last
+	// use before overwriting the shared elements.
 	Enqueue(elem *T) error
 }
 
-// Consumer is the interface for dequeueing elements.
-//
-// Consumer provides non-blocking dequeue operations. The element is returned
-// by value (copied from the queue's internal buffer). The original slot is
-// cleared to allow garbage collection of referenced objects.
-//
-// For large types (>512 bytes), consider using QueuePtr or QueueIndirect
-// instead to avoid copy overhead.
+// Consumer dequeues values without blocking.
 type Consumer[T any] interface {
-	// Dequeue removes and returns an element from the queue (non-blocking).
-	// Returns the dequeued element on success.
-	// Returns the zero value and [ErrWouldBlock] if the next item is unavailable.
-	//
-	// Thread safety depends on queue type:
-	//   - SPSC: single consumer only
-	//   - MPSC: single consumer only
-	//   - SPMC/MPMC: see the concrete queue's consumer contract
+	// Dequeue returns the next value and nil, or the zero value and
+	// [ErrWouldBlock] if the next item is unavailable. A successful dequeue
+	// clears the queue slot. The caller may still hold references in T.
 	Dequeue() (T, error)
 }
 
-// QueueIndirect is the combined interface for indirect (uintptr) queues.
-//
-// QueueIndirect passes indices or handles instead of full objects. This is
-// useful for buffer pools, object pools, or any index-based data structure.
-//
-// The interface intentionally excludes length because accurate counts in
-// lock-free algorithms require expensive cross-core synchronization.
-//
-// In this SPSC pool, one goroutine borrows buffers and one returns them.
-// After the last use of a buffer, return its index exactly once.
-//
-//	pool := make([][]byte, 1024)
-//	freeList := lfq.NewSPSCIndirect(len(pool))
-//	for i := range pool {
-//		pool[i] = make([]byte, 4096)
-//		freeList.Enqueue(uintptr(i))
-//	}
-//
-//	if idx, err := freeList.Dequeue(); err == nil {
-//		copy(pool[idx], "hello")
-//		freeList.Enqueue(idx)
-//	}
+// QueueIndirect passes uintptr handles such as indices into a buffer pool.
+// Keep the pool alive and return each borrowed index exactly once after the
+// buffer's last use. See [Builder.BuildIndirect] for compact handle limits.
 type QueueIndirect interface {
 	ProducerIndirect
 	ConsumerIndirect
@@ -118,9 +65,6 @@ type ConsumerIndirect interface {
 // A successful enqueue transfers ownership. The consumer receives the same
 // pointer. Packed pointer queues store address bits, so the caller must keep
 // each Go object live at a stable address until its consumer takes ownership.
-//
-// The interface intentionally excludes length because accurate counts in
-// lock-free algorithms require expensive cross-core synchronization.
 //
 // A package-level array provides stable storage. The producer may reuse a
 // slot after the consumer returns it.
@@ -160,28 +104,19 @@ type ConsumerPtr interface {
 	Dequeue() (unsafe.Pointer, error)
 }
 
-// Drainer signals that no more enqueues will occur.
-//
-// FAA-based queues (MPMC, SPMC, MPSC) implement this interface.
-// SPSC queues do not implement Drainer as they have no threshold mechanism.
+// Drainer marks the end of production on fetch-and-add queues. The caller
+// must stop new enqueues and wait for all producers before calling Drain.
+// The consumer still calls Dequeue to remove each item.
 //
 // When sharing [MPMC], [SPMC], [SPMCIndirect] or [SPMCPtr], use a fresh
-// queue for one batch of at most Cap() items. Wait for every producer's final
-// Enqueue to return, then call Drain. The first Dequeue on the queue must
-// follow Drain. The same consumer continues until [ErrWouldBlock].
+// queue for one batch of at most Cap() items. After all enqueues return,
+// call Drain to disable the dequeue threshold. Only then may one consumer
+// make the first Dequeue call and continue until [ErrWouldBlock].
 //
-// The FAA SPMC queues and generic FAA MPMC queue skip their dequeue
-// threshold after Drain. MPMCIndirect and MPMCPtr can always drain
-// published values.
-//
-// Example:
-//
-//	prodWg.Wait()  // Wait for producers to finish
-//	// For a queue value initialized with Init, use its address as q.
-//	if d, ok := any(q).(lfq.Drainer); ok {
-//		d.Drain()
-//	}
-//	// Drain the batch in this goroutine.
+// For live polling or concurrent consumers use [MPMCSeq], [SPMCSeq],
+// [SPMCIndirectSeq] or [SPMCPtrSeq], respectively. The default MPSC queues
+// accept Drain as a hint. On [MPMCIndirect] and [MPMCPtr] it is a no-op.
+// SPSC and sequence queues have no Drain method.
 type Drainer interface {
 	// Drain signals that all producers have finished. For the batch protocol
 	// in [Drainer], call it before the first Dequeue.

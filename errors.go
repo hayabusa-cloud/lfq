@@ -6,7 +6,9 @@ package lfq
 
 import "code.hybscloud.com/iox"
 
-// ErrWouldBlock indicates the operation cannot proceed immediately.
+// ErrWouldBlock is [iox.ErrWouldBlock]. The call transferred no item.
+// A refused enqueue leaves the item with the producer. During live polling,
+// a refused dequeue gives no indication that production has ended.
 //
 // A full queue can refuse an enqueue, and an empty queue can refuse a dequeue.
 // [MPSC.Dequeue], [MPSCIndirect.Dequeue], [MPSCPtr.Dequeue], [MPSCSeq.Dequeue],
@@ -14,26 +16,8 @@ import "code.hybscloud.com/iox"
 // next item. [SPMCSeq.Enqueue] and [MPMCSeq.Enqueue] can return it while a
 // consumer is releasing the next slot for reuse.
 //
-// During live polling, ErrWouldBlock signals backpressure. An event loop can
-// retry on a later turn, and a synchronous caller can wait with [iox.Backoff].
-//
-// This is an alias for [iox.ErrWouldBlock] for ecosystem consistency.
-//
-// Example:
-//
-//	backoff := iox.Backoff{}
-//	for {
-//	    err := q.Enqueue(&item)
-//	    if err == nil {
-//	        backoff.Reset()
-//	        break
-//	    }
-//	    if lfq.IsWouldBlock(err) {
-//	        backoff.Wait()  // Adaptive backpressure
-//	        continue
-//	    }
-//	    return err  // Unexpected error
-//	}
+// An event loop can retry on a later turn. A synchronous caller can use
+// [iox.Backoff] between attempts and reset it after a successful transfer.
 var ErrWouldBlock = iox.ErrWouldBlock
 
 // IsWouldBlock reports whether err indicates the operation would block.

@@ -11,12 +11,11 @@ import (
 
 // SPMCSeq is a CAS-based single-producer multi-consumer bounded queue.
 //
-// The single producer writes sequentially. Consumers use CAS to claim slots.
+// One producer publishes sequentially. Consumers use CAS to claim positions.
+// Use [SPMC] for a fresh batch with a single draining consumer.
 //
-// This is the Compact variant using n slots (vs 2n for FAA-based default).
-// Use [SPMC] for batches with a single draining consumer.
-//
-// Memory: n slots (16 bytes per slot)
+// For capacity n the ring has n slots. Each holds T, an 8-byte sequence
+// number and 56 bytes of padding.
 type SPMCSeq[T any] struct {
 	_        pad
 	head     atomix.Uint64 // Consumers CAS here
